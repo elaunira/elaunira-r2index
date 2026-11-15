@@ -512,3 +512,161 @@ describe('Analytics - downloads recorded before the client and partial columns e
     expect(clients.data.clients).toEqual([{ client: null, downloads: 1, unique_ips: 1 }]);
   });
 });
+
+describe('country of the client', () => {
+  /**
+   * Six downloads: FR x3 (two clients, one partial), DE x2 (one client), one unknown.
+   */
+  async function seedCountries(): Promise<void> {
+    await env.D1.prepare('DELETE FROM file_downloads').run();
+    const downloads: Record<string, unknown>[] = [
+      { country: 'FR', ip_address: '10.0.0.1', client: 'rclone', user_agent: 'rclone/v1.70' },
+      { country: 'FR', ip_address: '10.0.0.2', client: 'rclone', user_agent: 'rclone/v1.70' },
+      { country: 'FR', ip_address: '10.0.0.1', client: 'bypass', user_agent: 'Mozilla/5.0', partial: true },
+      { country: 'DE', ip_address: '10.0.0.3', user_agent: 'curl/8.5.0' },
+      { country: 'DE', ip_address: '10.0.0.3', user_agent: 'curl/8.5.0', remote_filename: 'other.pdf' },
+      { ip_address: '10.0.0.4', user_agent: 'curl/8.5.0' },
+    ];
+    for (const download of downloads) {
+      expect((await postDownload(download)).status).toBe(201);
+    }
+  }
+
+  type CountryList = { countries: { country: string | null; downloads: number; unique_ips: number }[]; period: unknown };
+  type Totals = { total_downloads: number; unique_downloads: number };
+
+  describe('POST /downloads', () => {
+    beforeEach(async () => {
+      await env.D1.prepare('DELETE FROM file_downloads').run();
+    });
+
+    it('stores and returns the country', async () => {
+      const response = await postDownload({ country: 'FR' });
+      expect(response.status).toBe(201);
+      expect(await response.json()).toMatchObject({ country: 'FR' });
+      expect(await env.D1.prepare('SELECT country FROM file_downloads').first()).toEqual({ country: 'FR' });
+    });
+
+    it('upper-cases the country', async () => {
+      const response = await postDownload({ country: 'de' });
+      expect(await response.json()).toMatchObject({ country: 'DE' });
+      expect(await env.D1.prepare('SELECT country FROM file_downloads').first()).toEqual({ country: 'DE' });
+    });
+
+    it('stores no country by default, nor for the unknown-country code', async () => {
+      expect(await (await postDownload()).json()).toMatchObject({ country: null });
+      expect(await (await postDownload({ country: 'XX' })).json()).toMatchObject({ country: null });
+    });
+
+    it.each([['three letters', 'FRA'], ['one letter', 'F'], ['digits', '25'], ['a number', 25], ['an empty value', '']])(
+      'rejects %s',
+      async (_label, country) => {
+        expect((await postDownload({ country })).status).toBe(400);
+      },
+    );
+  });
+
+  describe('GET /analytics/countries', () => {
+    beforeAll(seedCountries);
+
+    it('ranks countries by downloads, with unknown ones as one entry', async () => {
+      const { status, data } = await getAnalytics<CountryList>('countries');
+      expect(status).toBe(200);
+      expect(data.countries).toEqual([
+        { country: 'FR', downloads: 3, unique_ips: 2 },
+        { country: 'DE', downloads: 2, unique_ips: 1 },
+        { country: null, downloads: 1, unique_ips: 1 },
+      ]);
+      expect(data.period).toBeTruthy();
+    });
+
+    it('respects the limit and lists every country without one', async () => {
+      expect((await getAnalytics<CountryList>('countries', 'limit=1')).data.countries).toEqual([
+        { country: 'FR', downloads: 3, unique_ips: 2 },
+      ]);
+      expect((await getAnalytics<CountryList>('countries', 'limit=-1')).data.countries).toHaveLength(3);
+    });
+
+    it('combines with the other filters', async () => {
+      expect((await getAnalytics<CountryList>('countries', 'partial=false')).data.countries).toEqual([
+        { country: 'DE', downloads: 2, unique_ips: 1 },
+        { country: 'FR', downloads: 2, unique_ips: 2 },
+        { country: null, downloads: 1, unique_ips: 1 },
+      ]);
+      expect((await getAnalytics<CountryList>('countries', 'client=rclone')).data.countries).toEqual([
+        { country: 'FR', downloads: 2, unique_ips: 2 },
+      ]);
+      expect((await getAnalytics<CountryList>('countries', 'remote_filename=other.pdf')).data.countries).toEqual([
+        { country: 'DE', downloads: 1, unique_ips: 1 },
+      ]);
+    });
+
+    it('requires start and end, and authentication', async () => {
+      expect((await SELF.fetch('http://localhost/analytics/countries', { headers: createReadHeaders() })).status).toBe(400);
+      expect((await SELF.fetch(`http://localhost/analytics/countries?${analyticsPeriod()}`)).status).toBe(401);
+    });
+  });
+
+  describe('country filter', () => {
+    beforeAll(seedCountries);
+
+    it.each([
+      ['country=FR', 3, 2],
+      ['country=fr', 3, 2],
+      ['country=DE', 2, 1],
+      ['country=JP', 0, 0],
+      ['country=FR&partial=true', 1, 1],
+      ['country=FR&client=rclone', 2, 2],
+      ['country=DE&remote_filename=other.pdf', 1, 1],
+    ])('summary with %s', async (query, total, unique) => {
+      const { status, data } = await getAnalytics<Totals>('summary', query);
+      expect(status).toBe(200);
+      expect(data).toMatchObject({ total_downloads: total, unique_downloads: unique });
+    });
+
+    it('applies to the time series, clients, User-Agents and top files', async () => {
+      const series = await getAnalytics<{ buckets: { total_downloads: number }[] }>('timeseries', 'country=FR');
+      expect(series.data.buckets.reduce((sum, bucket) => sum + bucket.total_downloads, 0)).toBe(3);
+
+      const clients = await getAnalytics<{ clients: unknown[] }>('clients', 'country=FR');
+      expect(clients.data.clients).toEqual([
+        { client: 'rclone', downloads: 2, unique_ips: 2 },
+        { client: 'bypass', downloads: 1, unique_ips: 1 },
+      ]);
+
+      const userAgents = await getAnalytics<{ user_agents: unknown[] }>('user-agents', 'country=DE');
+      expect(userAgents.data.user_agents).toEqual([{ user_agent: 'curl/8.5.0', downloads: 2, unique_ips: 1 }]);
+
+      const topFiles = await getAnalytics<{ files: { remote_filename: string; downloads: number }[] }>('top-files', 'country=DE');
+      expect(topFiles.data.files.map((file) => [file.remote_filename, file.downloads]).sort()).toEqual([
+        ['other.pdf', 1],
+        ['report.pdf', 1],
+      ]);
+    });
+
+    it.each(['country=FRA', 'country=F', 'country=25', 'country='])('rejects %s', async (query) => {
+      expect((await getAnalytics<unknown>('summary', query)).status).toBe(400);
+      expect((await getAnalytics<unknown>('countries', query)).status).toBe(400);
+    });
+  });
+
+  describe('GET /analytics/timeseries - group_by=country', () => {
+    beforeAll(seedCountries);
+
+    it('breaks each bucket down by country', async () => {
+      const { status, data } = await getAnalytics<{
+        group_by: string;
+        buckets: { groups: unknown[]; total_downloads: number; total_unique_downloads: number }[];
+      }>('timeseries', 'group_by=country');
+      expect(status).toBe(200);
+      expect(data.group_by).toBe('country');
+      expect(data.buckets).toHaveLength(1);
+      expect(data.buckets[0].groups).toEqual([
+        { key: 'FR', downloads: 3, unique_downloads: 2 },
+        { key: 'DE', downloads: 2, unique_downloads: 1 },
+        { key: null, downloads: 1, unique_downloads: 1 },
+      ]);
+      expect(data.buckets[0]).toMatchObject({ total_downloads: 6, total_unique_downloads: 4 });
+    });
+  });
+});

@@ -93,6 +93,16 @@ describe('database at migration 0003, IP hashing not configured', () => {
     ]);
   });
 
+  it('records a download that reports a country, with its client, partial flag and bytes', async () => {
+    const response = await SELF.fetch(`${DOWNLOAD_URL}&client=osm-bypass-web`, {
+      headers: { ...readHeaders, 'X-Forwarded-Country': 'FR', 'X-Forwarded-For': IP, Range: 'bytes=0-4' },
+    });
+    expect(response.status).toBe(206);
+    await response.arrayBuffer();
+    const row = await env.D1.prepare('SELECT ip_address, client, partial, bytes FROM file_downloads').first();
+    expect(row).toEqual({ ip_address: IP, client: 'osm-bypass-web', partial: 1, bytes: 5 });
+  });
+
   it('de-duplicates within a window, also for concurrent requests', async () => {
     await Promise.all(Array.from({ length: 6 }, () => fetchAll({ client: 'test-window-1', ip: IP })));
     await fetchAll({ client: 'test-window-1', ip: IP });

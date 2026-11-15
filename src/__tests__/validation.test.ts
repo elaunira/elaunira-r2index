@@ -524,3 +524,32 @@ describe('analyticsParamsSchema - client, user_agent, partial and group_by', () 
     expect(analyticsParamsSchema.safeParse({ start: '2', end: '1', client: 'rclone' }).success).toBe(false);
   });
 });
+
+describe('country in the download and analytics schemas', () => {
+  const download = {
+    bucket: 'my-bucket',
+    remote_path: '/uploads/documents',
+    remote_filename: 'report.pdf',
+    ip_address: '192.168.1.1',
+  };
+  const period = { start: '1704067200000', end: '1706745600000' };
+
+  it('accepts a two-letter country in either case', () => {
+    for (const country of ['FR', 'fr', 'Fr']) {
+      expect(createDownloadSchema.safeParse({ ...download, country }).success).toBe(true);
+      expect(analyticsParamsSchema.safeParse({ ...period, country }).success).toBe(true);
+    }
+  });
+
+  it('rejects anything else', () => {
+    for (const country of ['', 'F', 'FRA', '25', 'F1', ' FR']) {
+      expect(createDownloadSchema.safeParse({ ...download, country }).success).toBe(false);
+      expect(analyticsParamsSchema.safeParse({ ...period, country }).success).toBe(false);
+    }
+    expect(createDownloadSchema.safeParse({ ...download, country: 25 }).success).toBe(false);
+  });
+
+  it('accepts group_by=country', () => {
+    expect(analyticsParamsSchema.safeParse({ ...period, group_by: 'country' }).success).toBe(true);
+  });
+});

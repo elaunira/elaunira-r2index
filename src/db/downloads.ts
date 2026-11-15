@@ -8,6 +8,7 @@ import type {
   DownloadsByIpResult,
   UserAgentStats,
   ClientStats,
+  CountryStats,
   AnalyticsGroupBy,
   GroupedTimeSeriesBucket,
 } from '../types';
@@ -48,6 +49,8 @@ export interface DownloadFilter {
   client?: string;
   user_agent?: string;
   partial?: boolean;
+  /** ISO 3166-1 alpha-2 code, upper case; needs the column added by migration 0005. */
+  country?: string;
   /**
    * Count unique clients on the keyed hash of the IP address rather than on the
    * address, so that downloads whose address was removed still count. Set by a
@@ -88,6 +91,10 @@ function buildDownloadConditions(filter: DownloadFilter, prefix: string): { cond
   if (filter.partial !== undefined) {
     conditions.push(`${prefix}partial = ?`);
     values.push(filter.partial ? 1 : 0);
+  }
+  if (filter.country) {
+    conditions.push(`${prefix}country = ?`);
+    values.push(filter.country);
   }
 
   return { conditions, values };
@@ -183,7 +190,21 @@ const BASE_DOWNLOAD_COLUMNS = [
   'downloaded_at', 'hour_bucket', 'day_bucket', 'month_bucket',
 ] as const;
 const DOWNLOAD_COLUMNS_0003 = [...BASE_DOWNLOAD_COLUMNS, 'client', 'partial', 'bytes'] as const;
-const DOWNLOAD_COLUMNS_0004 = [...DOWNLOAD_COLUMNS_0003, 'ip_hash'] as const;
+
+/**
+ * The column sets to try for a download, newest schema first: each one leaves
+ * out what the migration before it added. A column is only tried when the
+ * download has a value for it, so a deployment that does not hash addresses, or
+ * is not told the country, never depends on the migration that adds the column.
+ */
+function candidateColumns(withHash: boolean, withCountry: boolean): readonly string[][] {
+  const candidates: string[][] = [];
+  if (withCountry) candidates.push([...DOWNLOAD_COLUMNS_0003, ...(withHash ? ['ip_hash'] : []), 'country']); // 0005
+  if (withHash) candidates.push([...DOWNLOAD_COLUMNS_0003, 'ip_hash']); // 0004
+  candidates.push([...DOWNLOAD_COLUMNS_0003]); // 0003
+  candidates.push([...BASE_DOWNLOAD_COLUMNS]);
+  return candidates;
+}
 
 const DAY_MS = 86400000;
 
@@ -276,19 +297,16 @@ export async function recordDownload(
     client: input.client ?? null,
     partial: input.partial ?? false,
     bytes: input.bytes ?? null,
+    country: input.country ?? null,
   };
   const row: Record<string, unknown> = { ...record, partial: record.partial ? 1 : 0, ip_hash: options.ipHash ?? null };
 
-  // Only a deployment that hashes addresses writes the column of migration 0004,
-  // so one that does not never depends on that migration.
-  const generations: readonly (readonly string[])[] = options.ipHash
-    ? [DOWNLOAD_COLUMNS_0004, DOWNLOAD_COLUMNS_0003, BASE_DOWNLOAD_COLUMNS]
-    : [DOWNLOAD_COLUMNS_0003, BASE_DOWNLOAD_COLUMNS];
+  const generations = candidateColumns(options.ipHash != null, record.country !== null);
 
   for (const [index, columns] of generations.entries()) {
     // The address is only left out of a row that carries its hash: without the
     // hash column it is all that tells clients apart.
-    const addressless = options.keepAddress === false && options.ipHash != null && columns === DOWNLOAD_COLUMNS_0004;
+    const addressless = options.keepAddress === false && options.ipHash != null && columns.includes('ip_hash');
     let inserted: boolean;
     try {
       inserted = await insertDownload(db, addressless ? { ...row, ip_address: '' } : row, columns, options.windowSeconds);
@@ -301,11 +319,12 @@ export async function recordDownload(
       continue;
     }
 
-    if (columns === BASE_DOWNLOAD_COLUMNS) {
+    if (!columns.includes('client')) {
       record.client = null;
       record.partial = false;
       record.bytes = null;
     }
+    if (!columns.includes('country')) record.country = null;
     if (addressless) record.ip_address = '';
     return inserted ? record : null;
   }
@@ -687,10 +706,44 @@ export async function getClientStats(
 }
 
 // ============================================================================
-// Time Series by client or User-Agent
+// Countries
 // ============================================================================
 
-/** Downloads per time bucket, broken down by client label or by User-Agent instead of by file. */
+/** Downloads per country, most downloaded first. Downloads whose country is unknown are one entry with a null country. */
+export async function getCountryStats(
+  db: D1Database,
+  start: number,
+  end: number,
+  filter: FileFilter,
+  limit: number
+): Promise<CountryStats[]> {
+  const { conditions, values, needsFileJoin } = buildFileConditions(filter);
+
+  conditions.push('d.downloaded_at >= ?');
+  conditions.push('d.downloaded_at <= ?');
+  values.push(start, end);
+
+  const whereClause = `WHERE ${conditions.join(' AND ')}`;
+  const fromClause = buildFromClause(needsFileJoin);
+
+  const query = `
+    SELECT d.country, COUNT(*) as downloads, COUNT(DISTINCT ${uniqueKey(filter, 'd.')}) as unique_ips
+    FROM ${fromClause}
+    ${whereClause}
+    GROUP BY d.country
+    ORDER BY downloads DESC, d.country
+    ${limit === -1 ? '' : 'LIMIT ?'}
+  `;
+
+  const result = await db.prepare(query).bind(...values, ...(limit === -1 ? [] : [limit])).all<CountryStats>();
+  return result.results.map(r => ({ country: r.country, downloads: r.downloads, unique_ips: r.unique_ips }));
+}
+
+// ============================================================================
+// Time Series by client, User-Agent or country
+// ============================================================================
+
+/** Downloads per time bucket, broken down by client label, User-Agent or country instead of by file. */
 export async function getGroupedTimeSeries(
   db: D1Database,
   start: number,
@@ -701,7 +754,7 @@ export async function getGroupedTimeSeries(
   groupsLimit: number = 100
 ): Promise<GroupedTimeSeriesBucket[]> {
   const bucketCol = getBucketColumn(scale);
-  const groupCol = groupBy === 'client' ? 'd.client' : 'd.user_agent';
+  const groupCol = { client: 'd.client', user_agent: 'd.user_agent', country: 'd.country' }[groupBy];
   const { conditions, values, needsFileJoin } = buildFileConditions(filter);
 
   conditions.push(`d.${bucketCol} >= ?`);

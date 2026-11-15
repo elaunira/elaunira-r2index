@@ -28,6 +28,10 @@ interface DownloadInit {
   /** Sent as a proxy in front of r2index forwards them. */
   userAgent?: string;
   ip?: string;
+  /** Country as a proxy in front forwards it. */
+  country?: string;
+  /** Country as Cloudflare reports it on a direct request. */
+  cfCountry?: string;
   url?: string;
 }
 
@@ -36,6 +40,8 @@ function download(init: DownloadInit = {}): Promise<Response> {
   if (init.range) headers.Range = init.range;
   if (init.userAgent) headers['X-Forwarded-User-Agent'] = init.userAgent;
   if (init.ip) headers['X-Forwarded-For'] = init.ip;
+  if (init.country !== undefined) headers['X-Forwarded-Country'] = init.country;
+  if (init.cfCountry !== undefined) headers['CF-IPCountry'] = init.cfCountry;
   const url = new URL(init.url ?? DOWNLOAD_URL);
   if (init.client !== undefined) url.searchParams.set('client', init.client);
   return SELF.fetch(url.toString(), { method: init.method ?? 'GET', headers });
@@ -700,5 +706,56 @@ describe('the address is always written without a hash', () => {
     expect(record?.ip_address).toBe(IP);
     const row = await env.D1.prepare('SELECT ip_address, ip_hash FROM file_downloads').first();
     expect(row).toEqual({ ip_address: IP, ip_hash: null });
+  });
+});
+
+describe('GET /download - country of the client', () => {
+  const storedCountries = async () => {
+    const result = await env.D1.prepare('SELECT country FROM file_downloads ORDER BY downloaded_at, rowid').all<{ country: string | null }>();
+    return result.results.map((row) => row.country);
+  };
+
+  it('stores the country a proxy forwards', async () => {
+    await fetchAll({ country: 'FR' });
+    expect(await storedCountries()).toEqual(['FR']);
+  });
+
+  it('stores the country Cloudflare reports on a direct request', async () => {
+    await fetchAll({ cfCountry: 'DE' });
+    expect(await storedCountries()).toEqual(['DE']);
+  });
+
+  it('prefers the forwarded country, which is the client, to the one of the proxy', async () => {
+    await fetchAll({ country: 'JP', cfCountry: 'US' });
+    expect(await storedCountries()).toEqual(['JP']);
+  });
+
+  it('stores the code in upper case', async () => {
+    await fetchAll({ country: 'br' });
+    expect(await storedCountries()).toEqual(['BR']);
+  });
+
+  it('stores no country when none is reported', async () => {
+    await fetchAll();
+    expect(await storedCountries()).toEqual([null]);
+  });
+
+  it.each(['XX', 'T1', 'FRA', 'F', '12', 'France'])('serves and records the download but stores no country for %s', async (country) => {
+    const response = await download({ country });
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe(CONTENT);
+    expect(await storedCountries()).toEqual([null]);
+  });
+
+  it('keeps the other details of the download', async () => {
+    await fetchAll({ country: 'FR', ip: IP, client: 'osm-bypass-web', range: 'bytes=0-4' });
+    const row = await env.D1.prepare('SELECT ip_address, client, partial, bytes, country FROM file_downloads').first();
+    expect(row).toEqual({ ip_address: IP, client: 'osm-bypass-web', partial: 1, bytes: 5, country: 'FR' });
+  });
+
+  it('does not use the country to tell clients apart in the window', async () => {
+    await fetchAll({ client: 'test-window-1', ip: IP, country: 'FR' });
+    await fetchAll({ client: 'test-window-1', ip: IP, country: 'DE' });
+    expect(await countDownloads()).toBe(1);
   });
 });

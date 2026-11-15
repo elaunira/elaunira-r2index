@@ -4,6 +4,7 @@ import { getFileById, getFileByRemote } from '../db/queries';
 import { recordDownload } from '../db/downloads';
 import { getCountingConfig, isPartial, resolveCountingPolicy, sanitizeClient, shouldCount } from '../download-counting';
 import { hashIpFor, storesIpAddress } from '../ip-hash';
+import { sanitizeCountry } from '../country';
 import { Errors } from '../errors';
 import type { FileRecord } from '../types';
 
@@ -64,6 +65,11 @@ function getClientIp(c: { req: { header: (name: string) => string | undefined } 
 
 function getClientUserAgent(c: { req: { header: (name: string) => string | undefined } }): string | null {
   return c.req.header('x-forwarded-user-agent') ?? c.req.header('user-agent') ?? null;
+}
+
+/** The country of the client: what a proxy in front forwards, else what Cloudflare reports for this request. */
+function getClientCountry(c: { req: { header: (name: string) => string | undefined } }): string | null {
+  return sanitizeCountry(c.req.header('x-forwarded-country') ?? c.req.header('cf-ipcountry'));
 }
 
 /** Converts a bucket name to its expected R2 binding name (e.g. "my-assets" → "MY_ASSETS"). */
@@ -143,6 +149,7 @@ async function streamDownload(
         client: client ?? policy.client ?? null,
         partial: policy.partial ?? isPartial(range, object!.size, policy.firstChunkMinBytes),
         bytes: range ? range.end - range.start + 1 : object!.size,
+        country: getClientCountry(c),
       }, {
         // Requests without a known IP cannot be told apart, so they are not merged.
         windowSeconds: ip === 'unknown' ? undefined : policy.windowSeconds,

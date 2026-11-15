@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { CLIENT_PATTERN } from './download-counting';
+import { COUNTRY_PATTERN } from './country';
 
 // ============================================================================
 // Create/Upsert File Schema
@@ -107,6 +108,7 @@ export const createDownloadSchema = z.object({
   client: z.string().regex(CLIENT_PATTERN).optional(),
   partial: z.boolean().optional(),
   bytes: z.number().int().nonnegative().optional(),
+  country: z.string().regex(COUNTRY_PATTERN).optional(), // ISO 3166-1 alpha-2
 });
 
 export type CreateDownloadInput = z.infer<typeof createDownloadSchema>;
@@ -120,6 +122,7 @@ export const downloadFilterSchema = z.object({
   client: z.string().regex(CLIENT_PATTERN).optional(),
   user_agent: z.string().min(1).max(500).optional(),
   partial: z.enum(['true', 'false']).optional(),
+  country: z.string().regex(COUNTRY_PATTERN).optional(),
 });
 
 export const analyticsParamsSchema = z.object({
@@ -136,7 +139,7 @@ export const analyticsParamsSchema = z.object({
   tags: z.string().max(500).optional(),
   ip: z.string().max(45).optional(),
   ...downloadFilterSchema.shape,
-  group_by: z.enum(['file', 'client', 'user_agent']).optional(),
+  group_by: z.enum(['file', 'client', 'user_agent', 'country']).optional(),
   limit: z.string().regex(/^(-1|\d+)$/).optional(),
   offset: z.string().regex(/^\d+$/).optional(),
 }).refine(data => parseInt(data.start, 10) <= parseInt(data.end, 10), {

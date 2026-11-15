@@ -109,6 +109,8 @@ Run the same command after upgrading the package: a release can add a migration.
 
 Version 2.2.0 adds `0004`, which gives `file_downloads` an `ip_hash` column. It is only used by a deployment that sets `IP_HASH_SECRET` (see [IP Address Hashing](#ip-address-hashing)); apply the migration before setting that secret. Without the secret nothing reads or writes the column, so a database that stopped at `0003` is unaffected.
 
+Version 2.3.0 adds `0005`, which gives `file_downloads` a `country` column. It is filled when the request reports the country of the client (see [Download File](#download-file)). Until the migration is applied, downloads are recorded without the country and everything else works as before; only the `country` filter, `group_by=country` and `GET /analytics/countries` need it.
+
 ### 7. Set API tokens
 
 ```bash
@@ -220,6 +222,7 @@ The configuration is a default policy and an ordered list of rules:
 | `client` | The `client` parameter of the request, else the name given by the matching rule, else null. Letters, digits, `.`, `_` and `-`, at most 64 characters, starting with a letter or digit; any other value is ignored. |
 | `partial` | Whether the recorded request asked for only part of the file. A range covering the whole file, such as `bytes=0-`, is not partial. |
 | `bytes` | The number of bytes the recorded response carried: the file size for a full request, the range length otherwise. |
+| `country` | The country of the client as an ISO 3166-1 alpha-2 code, when the request reports it; null otherwise. |
 
 **Multi-connection downloads.** A tool such as rclone or aria2 fetches one file as many ranges in parallel. Under `count: "start"` only the chunk starting at byte 0 is recorded, and by default it is a partial read like any other range. `first_chunk_min_bytes` tells the two apart by size: a tool that reads part of a file starts with a header of a few bytes or kilobytes, whereas a download chunk is megabytes long. With `"first_chunk_min_bytes": 1048576`, a range from byte 0 of 1 MiB or more is recorded as a full download, whichever tool sent it. A range that does not start at byte 0 is always partial, and an explicit `partial` on a rule wins over the size.
 
@@ -617,6 +620,14 @@ Streams a file from R2 and returns its content. Whether the request is recorded 
 
 `Range` requests with a single range are honoured (`206`, or `416` when the range cannot be satisfied); a malformed or multi-range header is ignored and the whole file is served. `HEAD` returns the headers without a body and is never recorded.
 
+The country of the client is recorded with the download when the request carries it: in `X-Forwarded-Country`, set by a proxy in front of r2index, or else in `CF-IPCountry`, which Cloudflare adds to requests it receives directly. A Worker that calls r2index through a service binding has to forward it, since r2index then only sees that Worker's request:
+
+```typescript
+headers.set('X-Forwarded-Country', request.cf?.country ?? '');
+```
+
+The value must be an ISO 3166-1 alpha-2 code; anything else, including the `XX` and `T1` codes Cloudflare uses for an unknown country and for Tor, is recorded as no country.
+
 **By ID:**
 
 ```bash
@@ -671,6 +682,7 @@ Records a file download event for analytics tracking.
 | `client` | string | No | Label of the tool that downloaded (letters, digits, `.`, `_`, `-`; at most 64 characters) |
 | `partial` | boolean | No | Whether only part of the file was downloaded (default: `false`) |
 | `bytes` | integer | No | Number of bytes downloaded |
+| `country` | string | No | Country of the client (ISO 3166-1 alpha-2) |
 
 A download recorded here is always stored: the [Download Counting](#download-counting) policy only applies to `GET /download`.
 
@@ -707,7 +719,8 @@ curl -X POST "https://r2index.acme.com/downloads" \
   "month_bucket": 202402,
   "client": null,
   "partial": false,
-  "bytes": null
+  "bytes": null,
+  "country": null
 }
 ```
 
@@ -726,9 +739,10 @@ Returns download counts over time, grouped by hour, day, or month.
 | `bucket` | string | No | Filter by bucket |
 | `category` | string | No | Filter by file category (requires JOIN with files table) |
 | `client` | string | No | Filter by client label |
+| `country` | string | No | Filter by country of the client (ISO 3166-1 alpha-2) |
 | `end` | integer | Yes | End timestamp (ms) |
 | `entity` | string | No | Filter by file entity (requires JOIN with files table) |
-| `group_by` | string | No | What each bucket is broken down by: `file` (default), `client` or `user_agent` |
+| `group_by` | string | No | What each bucket is broken down by: `file` (default), `client`, `user_agent` or `country` |
 | `limit` | integer | No | Max files (or groups) per bucket (default: 100, max: 1000) |
 | `partial` | string | No | `true` for partial downloads only, `false` for full downloads only |
 | `remote_filename` | string | No | Filter by remote filename |
@@ -740,7 +754,7 @@ Returns download counts over time, grouped by hour, day, or month.
 | `tags` | string | No | Filter by file tags (comma-separated, must have ALL; requires JOIN) |
 | `user_agent` | string | No | Filter by exact User-Agent |
 
-The `client`, `user_agent` and `partial` filters are accepted by every analytics endpoint except By IP, and can be combined with the file filters.
+The `client`, `user_agent`, `partial` and `country` filters are accepted by every analytics endpoint except By IP, and can be combined with the file filters.
 
 **Example Request:**
 
@@ -787,7 +801,7 @@ curl "https://r2index.acme.com/analytics/timeseries?start=1704067200000&end=1706
 - `timestamp`: Start of the time bucket (e.g., for `scale=day`, midnight UTC of that day; for `scale=month`, YYYYMM integer like `202401`)
 - `id`: File ID from the index (null if file not in index)
 
-**Grouped by client or User-Agent:**
+**Grouped by client, User-Agent or country:**
 
 ```bash
 curl "https://r2index.acme.com/analytics/timeseries?start=1704067200000&end=1706745600000&group_by=client"
@@ -813,7 +827,7 @@ curl "https://r2index.acme.com/analytics/timeseries?start=1704067200000&end=1706
 }
 ```
 
-- `key`: The client label or the User-Agent; null for downloads that have none
+- `key`: The client label, the User-Agent or the country code; null for downloads that have none
 - `total_unique_downloads` counts each IP address once, even when it appears in several groups
 
 ### Analytics: Summary
@@ -824,7 +838,7 @@ GET /analytics/summary
 
 Returns aggregate statistics for a time period.
 
-**Query Parameters:** Same as Time Series (`start`, `end`, `bucket`, `remote_path`, `remote_filename`, `remote_version`, `category`, `subcategory`, `entity`, `tags`, `client`, `user_agent`, `partial`).
+**Query Parameters:** Same as Time Series (`start`, `end`, `bucket`, `remote_path`, `remote_filename`, `remote_version`, `category`, `subcategory`, `entity`, `tags`, `client`, `user_agent`, `partial`, `country`).
 
 **Example Requests:**
 
@@ -955,6 +969,37 @@ curl "https://r2index.acme.com/analytics/clients?start=1704067200000&end=1706745
 
 - `client`: null groups the downloads that carry no client label
 
+### Analytics: Countries
+
+```
+GET /analytics/countries
+```
+
+Returns download statistics grouped by the country of the client.
+
+**Query Parameters:** Same as Time Series (`start`, `end`, all file and download filters), plus `limit` (default: 250, which is every country; `-1` for no limit).
+
+**Example Request:**
+
+```bash
+curl "https://r2index.acme.com/analytics/countries?start=1704067200000&end=1706745600000"
+```
+
+**Response:**
+
+```json
+{
+  "countries": [
+    { "country": "DE", "downloads": 410, "unique_ips": 180 },
+    { "country": "US", "downloads": 390, "unique_ips": 205 },
+    { "country": null, "downloads": 40, "unique_ips": 31 }
+  ],
+  "period": { "start": 1704067200000, "end": 1706745600000 }
+}
+```
+
+- `country`: null groups the downloads whose country is unknown, including those recorded before migration `0005`
+
 ### Analytics: Top Files
 
 ```
@@ -1026,6 +1071,7 @@ Returns download counts for a single file, grouped by time bucket.
 | `client` | string | No | Filter by client label |
 | `user_agent` | string | No | Filter by exact User-Agent |
 | `partial` | string | No | `true` for partial downloads only, `false` for full downloads only |
+| `country` | string | No | Filter by country of the client (ISO 3166-1 alpha-2) |
 
 **Example Request:**
 
@@ -1188,6 +1234,7 @@ export default {
 | `bucket` | TEXT | S3/R2 bucket name |
 | `bytes` | INTEGER | Bytes carried by the recorded response (null when unknown) |
 | `client` | TEXT | Client label: the request's `client` parameter or the name given by a counting rule (null when none) |
+| `country` | TEXT | Country of the client, ISO 3166-1 alpha-2 (null when unknown) |
 | `day_bucket` | INTEGER | Pre-computed day bucket for fast aggregation |
 | `downloaded_at` | INTEGER | Download timestamp (ms) |
 | `hour_bucket` | INTEGER | Pre-computed hour bucket for fast aggregation |

@@ -116,6 +116,13 @@ describe('database without migration 0003', () => {
     expect(await countDownloads()).toBe(1);
   });
 
+  it('serves and records a download that reports a country', async () => {
+    const response = await SELF.fetch(DOWNLOAD_URL, { headers: { ...readHeaders, 'X-Forwarded-Country': 'FR', 'X-Forwarded-For': IP } });
+    expect(response.status).toBe(200);
+    await response.arrayBuffer();
+    expect(await env.D1.prepare('SELECT ip_address FROM file_downloads').first()).toEqual({ ip_address: IP });
+  });
+
   it('still applies counting rules', async () => {
     await fetchAll({ client: 'test-none-1' });
     expect(await countDownloads()).toBe(0);

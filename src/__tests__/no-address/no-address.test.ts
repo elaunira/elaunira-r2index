@@ -127,6 +127,12 @@ describe('recording downloads without the address', () => {
     expect(await storedDownloads()).toEqual([{ ip_address: '', ip_hash: HASH_A }]);
   });
 
+  it('stores the country, which is not the address', async () => {
+    await fetchAll({ ip: IP_A, country: 'FR' });
+    const row = await env.D1.prepare('SELECT ip_address, ip_hash, country FROM file_downloads').first();
+    expect(row).toEqual({ ip_address: '', ip_hash: HASH_A, country: 'FR' });
+  });
+
   it('records a download whose address is unknown', async () => {
     await fetchAll();
     expect(await storedDownloads()).toEqual([{ ip_address: '', ip_hash: await hashIp(SECRET, 'unknown') }]);

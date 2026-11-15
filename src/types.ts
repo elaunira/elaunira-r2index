@@ -168,6 +168,8 @@ export interface DownloadRecord {
   partial: boolean;
   /** Bytes carried by the recorded response; null when unknown. */
   bytes: number | null;
+  /** Country of the client (ISO 3166-1 alpha-2), as a proxy or Cloudflare reported it; null when unknown. */
+  country: string | null;
 }
 
 export interface CreateDownloadInput {
@@ -180,6 +182,7 @@ export interface CreateDownloadInput {
   client?: string | null;
   partial?: boolean;
   bytes?: number | null;
+  country?: string | null;
 }
 
 export type AnalyticsScale = 'hour' | 'day' | 'month';
@@ -246,11 +249,18 @@ export interface ClientStats {
   unique_ips: number;
 }
 
+/** Downloads from one country; `country` is null for downloads whose country is unknown. */
+export interface CountryStats {
+  country: string | null;
+  downloads: number;
+  unique_ips: number;
+}
+
 /** A dimension other than the file that a time series can be broken down by. */
-export type AnalyticsGroupBy = 'client' | 'user_agent';
+export type AnalyticsGroupBy = 'client' | 'user_agent' | 'country';
 
 export interface GroupDownloadStats {
-  /** The client label or User-Agent; null for downloads that carry none. */
+  /** The client label, User-Agent or country code; null for downloads that carry none. */
   key: string | null;
   downloads: number;
   unique_downloads: number;

@@ -7,6 +7,7 @@ import {
   getDownloadsByIp,
   getUserAgentStats,
   getClientStats,
+  getCountryStats,
   getTopFiles,
   getFileDownloadCounts,
 } from '../db/downloads';
@@ -16,6 +17,7 @@ import { Errors, validationError } from '../errors';
 import { analyticsParamsSchema, downloadFilterSchema } from '../validation';
 import type { AnalyticsParamsInput } from '../validation';
 import { getIpHashSecret, hashIpFor } from '../ip-hash';
+import { sanitizeCountry } from '../country';
 
 const app = new Hono<{ Bindings: Env; Variables: Variables }>();
 
@@ -36,6 +38,7 @@ function getAnalyticsParams(c: Context) {
     client: c.req.query('client'),
     user_agent: c.req.query('user_agent'),
     partial: c.req.query('partial'),
+    country: c.req.query('country'),
     group_by: c.req.query('group_by'),
     limit: c.req.query('limit'),
     offset: c.req.query('offset'),
@@ -60,6 +63,7 @@ function toFileFilter(data: AnalyticsParamsInput, env: Env): FileFilter {
     client: data.client,
     user_agent: data.user_agent,
     partial: data.partial === undefined ? undefined : data.partial === 'true',
+    country: sanitizeCountry(data.country) ?? undefined,
   };
 }
 
@@ -85,8 +89,8 @@ app.get('/timeseries', async (c) => {
   const period = { start: parseInt(start, 10), end: parseInt(end, 10) };
   const itemsLimit = parseLimit(limit, 100, 1000);
 
-  // Broken down by client label or User-Agent instead of by file
-  if (group_by === 'client' || group_by === 'user_agent') {
+  // Broken down by client label, User-Agent or country instead of by file
+  if (group_by !== undefined && group_by !== 'file') {
     const data = await getGroupedTimeSeries(
       c.get('db'),
       period.start,
@@ -218,6 +222,31 @@ app.get('/clients', async (c) => {
   });
 });
 
+// Get country stats (downloads per country of the client)
+app.get('/countries', async (c) => {
+  const params = getAnalyticsParams(c);
+  const parsed = analyticsParamsSchema.safeParse(params);
+
+  if (!parsed.success) {
+    return c.json(validationError(parsed.error.flatten().fieldErrors), 400);
+  }
+
+  const { start, end, limit } = parsed.data;
+  const data = await getCountryStats(
+    c.get('db'),
+    parseInt(start, 10),
+    parseInt(end, 10),
+    toFileFilter(parsed.data, c.env),
+    parseLimit(limit, 250, 250)
+  );
+
+  setCacheHeaders(c);
+  return c.json({
+    countries: data,
+    period: { start: parseInt(start, 10), end: parseInt(end, 10) },
+  });
+});
+
 // Get top files by downloads
 app.get('/top-files', async (c) => {
   const params = getAnalyticsParams(c);
@@ -273,6 +302,7 @@ app.get('/file/:id/downloads', async (c) => {
     client: c.req.query('client'),
     user_agent: c.req.query('user_agent'),
     partial: c.req.query('partial'),
+    country: c.req.query('country'),
   });
   if (!filters.success) {
     return c.json(validationError(filters.error.flatten().fieldErrors), 400);
@@ -288,6 +318,7 @@ app.get('/file/:id/downloads', async (c) => {
       client: filters.data.client,
       user_agent: filters.data.user_agent,
       partial: filters.data.partial === undefined ? undefined : filters.data.partial === 'true',
+      country: sanitizeCountry(filters.data.country) ?? undefined,
       uniqueByHash: getIpHashSecret(c.env) !== null,
     }
   );

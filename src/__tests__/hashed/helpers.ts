@@ -47,10 +47,13 @@ export async function resetWithOneFile(): Promise<string> {
   return ((await created.json()) as { id: string }).id;
 }
 
-export async function fetchAll(init: { range?: string; client?: string; ip?: string; userAgent?: string } = {}): Promise<Response> {
+export async function fetchAll(
+  init: { range?: string; client?: string; ip?: string; userAgent?: string; country?: string } = {},
+): Promise<Response> {
   const headers: Record<string, string> = { ...readHeaders };
   if (init.range) headers.Range = init.range;
   if (init.ip) headers['X-Forwarded-For'] = init.ip;
+  if (init.country) headers['X-Forwarded-Country'] = init.country;
   if (init.userAgent) headers['X-Forwarded-User-Agent'] = init.userAgent;
   const url = new URL(DOWNLOAD_URL);
   if (init.client) url.searchParams.set('client', init.client);

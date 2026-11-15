@@ -114,10 +114,10 @@ describe('recording downloads with IP hashing', () => {
     expect(await storedDownloads()).toEqual([{ ip_address: IP_A, ip_hash: HASH_A }]);
   });
 
-  it('keeps the client, partial flag and bytes', async () => {
-    await fetchAll({ ip: IP_A, client: 'osm-bypass-web', range: 'bytes=0-4' });
-    const row = await env.D1.prepare('SELECT client, partial, bytes, ip_hash FROM file_downloads').first();
-    expect(row).toEqual({ client: 'osm-bypass-web', partial: 1, bytes: 5, ip_hash: HASH_A });
+  it('keeps the client, partial flag, bytes and country', async () => {
+    await fetchAll({ ip: IP_A, client: 'osm-bypass-web', range: 'bytes=0-4', country: 'FR' });
+    const row = await env.D1.prepare('SELECT client, partial, bytes, country, ip_hash FROM file_downloads').first();
+    expect(row).toEqual({ client: 'osm-bypass-web', partial: 1, bytes: 5, country: 'FR', ip_hash: HASH_A });
   });
 });
 

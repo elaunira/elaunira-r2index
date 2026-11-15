@@ -4,6 +4,7 @@ import { createDownload } from '../db/downloads';
 import { validationError } from '../errors';
 import { createDownloadSchema } from '../validation';
 import { hashIpFor, storesIpAddress } from '../ip-hash';
+import { sanitizeCountry } from '../country';
 
 const app = new Hono<{ Bindings: Env; Variables: Variables }>();
 
@@ -16,7 +17,7 @@ app.post('/', async (c) => {
     return c.json(validationError(parsed.error.flatten().fieldErrors), 400);
   }
 
-  const download = await createDownload(c.get('db'), parsed.data, {
+  const download = await createDownload(c.get('db'), { ...parsed.data, country: sanitizeCountry(parsed.data.country) }, {
     ipHash: await hashIpFor(c.env, parsed.data.ip_address),
     keepAddress: storesIpAddress(c.env),
   });
