@@ -40,6 +40,25 @@ export async function hashIp(secret: string, ip: string): Promise<string> {
   return Array.from(new Uint8Array(signature, 0, HASH_BYTES), (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
+/**
+ * DOWNLOADS_IP_RETENTION_DAYS as a number of days: null when unset, so
+ * addresses are kept; undefined when it is not a whole number of days.
+ */
+export function parseIpRetentionDays(value: unknown): number | null | undefined {
+  if (value === undefined || value === null || value === '') return null;
+  return typeof value === 'string' && /^\d{1,5}$/.test(value) ? parseInt(value, 10) : undefined;
+}
+
+/**
+ * Whether a new download is stored with its IP address. It is not when the
+ * deployment hashes addresses and keeps them for zero days: the hash alone is
+ * then written, and the address never reaches the database. Without a secret
+ * the address is the only thing that tells clients apart, so it is always kept.
+ */
+export function storesIpAddress(env: { IP_HASH_SECRET?: unknown; DOWNLOADS_IP_RETENTION_DAYS?: unknown }): boolean {
+  return getIpHashSecret(env) === null || parseIpRetentionDays(env.DOWNLOADS_IP_RETENTION_DAYS) !== 0;
+}
+
 /** The hash of an address for this deployment, or null when hashing is not configured. */
 export async function hashIpFor(env: { IP_HASH_SECRET?: unknown }, ip: string): Promise<string | null> {
   const secret = getIpHashSecret(env);

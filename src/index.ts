@@ -11,7 +11,7 @@ import analyticsRoutes from './routes/analytics';
 import { anonymizeDownloads, cleanupOldDownloads, isMissingColumnError } from './db/downloads';
 import type { AnonymizeResult } from './db/downloads';
 import { Errors } from './errors';
-import { getIpHashSecret, hashIp } from './ip-hash';
+import { getIpHashSecret, hashIp, parseIpRetentionDays } from './ip-hash';
 
 const app = new Hono<{ Bindings: Env; Variables: Variables }>();
 
@@ -72,15 +72,6 @@ app.post('/maintenance/cleanup-downloads', async (c) => {
   const deleted = await cleanupOldDownloads(c.get('db'), retentionDays);
   return c.json({ deleted_count: deleted, retention_days: retentionDays });
 });
-
-/**
- * DOWNLOADS_IP_RETENTION_DAYS as a number of days: null when unset, so no
- * address is removed; undefined when it is not a whole number of days.
- */
-function parseIpRetentionDays(value: string | undefined): number | null | undefined {
-  if (value === undefined || value === '') return null;
-  return /^\d{1,5}$/.test(value) ? parseInt(value, 10) : undefined;
-}
 
 // Maintenance: give every download the keyed hash of its IP address, and remove
 // the address from downloads older than DOWNLOADS_IP_RETENTION_DAYS

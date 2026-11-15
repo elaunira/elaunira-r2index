@@ -3,7 +3,7 @@ import type { Env, Variables } from '../types';
 import { createDownload } from '../db/downloads';
 import { validationError } from '../errors';
 import { createDownloadSchema } from '../validation';
-import { hashIpFor } from '../ip-hash';
+import { hashIpFor, storesIpAddress } from '../ip-hash';
 
 const app = new Hono<{ Bindings: Env; Variables: Variables }>();
 
@@ -16,7 +16,10 @@ app.post('/', async (c) => {
     return c.json(validationError(parsed.error.flatten().fieldErrors), 400);
   }
 
-  const download = await createDownload(c.get('db'), parsed.data, await hashIpFor(c.env, parsed.data.ip_address));
+  const download = await createDownload(c.get('db'), parsed.data, {
+    ipHash: await hashIpFor(c.env, parsed.data.ip_address),
+    keepAddress: storesIpAddress(c.env),
+  });
   return c.json(download, 201);
 });
 

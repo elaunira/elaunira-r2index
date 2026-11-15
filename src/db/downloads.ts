@@ -251,7 +251,8 @@ async function insertDownload(
  * Records a download. With `windowSeconds`, nothing is written and null is
  * returned when the same client already has a download of the same file and
  * full/partial class within that window. `ipHash` is the keyed hash of the
- * address, for a deployment that hashes addresses.
+ * address, for a deployment that hashes addresses; with `keepAddress: false`
+ * the hash is stored alone and the address is never written.
  *
  * A database that has not run the latest migrations is still written to,
  * without the columns it lacks.
@@ -259,7 +260,7 @@ async function insertDownload(
 export async function recordDownload(
   db: D1Database,
   input: CreateDownloadInput,
-  options: { windowSeconds?: number; ipHash?: string | null } = {},
+  options: { windowSeconds?: number; ipHash?: string | null; keepAddress?: boolean } = {},
 ): Promise<DownloadRecord | null> {
   const downloadedAt = Date.now();
   const record: DownloadRecord = {
@@ -285,9 +286,12 @@ export async function recordDownload(
     : [DOWNLOAD_COLUMNS_0003, BASE_DOWNLOAD_COLUMNS];
 
   for (const [index, columns] of generations.entries()) {
+    // The address is only left out of a row that carries its hash: without the
+    // hash column it is all that tells clients apart.
+    const addressless = options.keepAddress === false && options.ipHash != null && columns === DOWNLOAD_COLUMNS_0004;
     let inserted: boolean;
     try {
-      inserted = await insertDownload(db, row, columns, options.windowSeconds);
+      inserted = await insertDownload(db, addressless ? { ...row, ip_address: '' } : row, columns, options.windowSeconds);
     } catch (error) {
       if (!isMissingColumnError(error) || index === generations.length - 1) throw error;
       if (!warnedOutdatedSchema) {
@@ -302,6 +306,7 @@ export async function recordDownload(
       record.partial = false;
       record.bytes = null;
     }
+    if (addressless) record.ip_address = '';
     return inserted ? record : null;
   }
 
@@ -312,9 +317,9 @@ export async function recordDownload(
 export async function createDownload(
   db: D1Database,
   input: CreateDownloadInput,
-  ipHash?: string | null,
+  options: { ipHash?: string | null; keepAddress?: boolean } = {},
 ): Promise<DownloadRecord> {
-  return (await recordDownload(db, input, { ipHash })) as DownloadRecord;
+  return (await recordDownload(db, input, options)) as DownloadRecord;
 }
 
 // ============================================================================

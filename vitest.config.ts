@@ -2,11 +2,12 @@ import { defineWorkersConfig } from '@cloudflare/vitest-pool-workers/config';
 import { configDefaults } from 'vitest/config';
 
 // The default project: no IP hash secret, as in a deployment that does not hash
-// addresses. Tests that need one live in src/__tests__/hashed and run with
-// vitest.hashed.config.ts.
+// addresses. Tests that need one live in src/__tests__/hashed (addresses kept
+// 30 days, vitest.hashed.config.ts) and src/__tests__/no-address (addresses
+// never stored, vitest.no-address.config.ts).
 export default defineWorkersConfig({
   test: {
-    exclude: [...configDefaults.exclude, 'src/__tests__/hashed/**'],
+    exclude: [...configDefaults.exclude, 'src/__tests__/hashed/**', 'src/__tests__/no-address/**'],
     poolOptions: {
       workers: {
         wrangler: { configPath: './wrangler.example.jsonc' },

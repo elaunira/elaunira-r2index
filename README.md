@@ -151,7 +151,7 @@ See [`wrangler.example.jsonc`](wrangler.example.jsonc) for the full configuratio
 |----------|-------------|---------|
 | `CACHE_MAX_AGE` | Cache-Control max-age in seconds. Set to `-1` to disable caching globally. | `60` |
 | `DOWNLOADS_COUNTING` | Which requests to `GET /download` are recorded as downloads, per client or User-Agent. A JSON object (or the same as a JSON string). See [Download Counting](#download-counting). | Full requests and ranges starting at byte 0 |
-| `DOWNLOADS_IP_RETENTION_DAYS` | Days after which the maintenance job removes the IP address of a download, keeping its hash. Needs `IP_HASH_SECRET`. `0` removes every address at each run. | Addresses are kept |
+| `DOWNLOADS_IP_RETENTION_DAYS` | Days after which the maintenance job removes the IP address of a download, keeping its hash. Needs `IP_HASH_SECRET`. With `0` the address is never stored: only the hash is written. | Addresses are kept |
 | `DOWNLOADS_RETENTION_DAYS` | Days to keep download records before cleanup | `365` for the cleanup endpoint; nothing is deleted by `runMaintenance` when unset |
 | `IP_HASH_SECRET` | Secret that client IP addresses are hashed with (set via `wrangler secret put`). When set, every download also stores the hash and unique clients are counted on it. See [IP Address Hashing](#ip-address-hashing). | Optional |
 | `R2INDEX_WRITE_TOKEN` | Bearer token for write operations (set via `wrangler secret put`) | Required |
@@ -235,6 +235,8 @@ Counting unique clients needs something that is the same for every download of o
 - Unique clients are counted on the hash in every analytics endpoint, so a download whose address has been removed still counts, and a client seen before and after the removal counts once.
 - The [maintenance job](#maintenance-anonymize-downloads) gives a hash to downloads recorded before the secret was set, and removes the address of downloads older than `DOWNLOADS_IP_RETENTION_DAYS`. An address is only removed from a row that has its hash.
 - The de-duplication window and `GET /analytics/by-ip` use the hash too, so both keep working on downloads without an address.
+
+**Never storing the address.** With `DOWNLOADS_IP_RETENTION_DAYS` set to `0`, a download is recorded with its hash and an empty address: the address is hashed in memory and never written to the database. The maintenance job then only has existing downloads to convert, which it does in one run. Nothing the service does needs the address once it has the hash; what is given up is reading who a client is from the database. The address is still written when there is no column for the hash (migration `0004` not applied), since nothing else would tell clients apart.
 
 To enable it: apply migration `0004`, set the secret, then run the maintenance job once (or wait for its schedule) so existing downloads get their hash. Until that first run, a client with both hashed and unhashed downloads is counted twice.
 

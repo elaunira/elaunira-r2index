@@ -80,13 +80,16 @@ let sequence = 0;
 
 /**
  * Inserts a download as a release before IP hashing wrote it: with its address
- * and no hash. `ageDays` moves it back in time.
+ * and no hash. `ageDays` moves it back in time. Rows start a minute in the past
+ * and each call is one millisecond later than the previous one: rows of the
+ * same age keep their insertion order however fast they are written, and none
+ * is dated in the future.
  */
 export async function insertUnhashed(
   ip: string,
   options: { ageDays?: number; userAgent?: string; client?: string | null; filename?: string } = {},
 ): Promise<void> {
-  const at = Date.now() - (options.ageDays ?? 0) * DAY_MS - ++sequence;
+  const at = Date.now() - (options.ageDays ?? 0) * DAY_MS - 60_000 + ++sequence;
   const date = new Date(at);
   await env.D1.prepare(`
     INSERT INTO file_downloads (id, bucket, remote_path, remote_filename, remote_version, ip_address, user_agent,

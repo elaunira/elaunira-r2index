@@ -685,3 +685,20 @@ describe('IP hashing is off without a secret', () => {
     expect([401, 403]).toContain(reader.status);
   });
 });
+
+describe('the address is always written without a hash', () => {
+  it('ignores a request not to keep it when there is no hash to store instead', async () => {
+    const { recordDownload } = await import('../db/downloads');
+    const record = await recordDownload(env.D1, {
+      bucket: BUCKET,
+      remote_path: REMOTE_PATH,
+      remote_filename: REMOTE_FILENAME,
+      remote_version: REMOTE_VERSION,
+      ip_address: IP,
+    }, { keepAddress: false });
+
+    expect(record?.ip_address).toBe(IP);
+    const row = await env.D1.prepare('SELECT ip_address, ip_hash FROM file_downloads').first();
+    expect(row).toEqual({ ip_address: IP, ip_hash: null });
+  });
+});
