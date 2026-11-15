@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { CLIENT_PATTERN } from './download-counting';
 
 // ============================================================================
 // Create/Upsert File Schema
@@ -103,6 +104,9 @@ export const createDownloadSchema = z.object({
   remote_version: z.string().min(1).max(100).optional(),
   ip_address: z.string().min(1).max(45), // IPv6 max length
   user_agent: z.string().max(500).optional(),
+  client: z.string().regex(CLIENT_PATTERN).optional(),
+  partial: z.boolean().optional(),
+  bytes: z.number().int().nonnegative().optional(),
 });
 
 export type CreateDownloadInput = z.infer<typeof createDownloadSchema>;
@@ -110,6 +114,13 @@ export type CreateDownloadInput = z.infer<typeof createDownloadSchema>;
 // ============================================================================
 // Analytics Params Schema
 // ============================================================================
+
+// Filters on the download itself, shared by the analytics endpoints
+export const downloadFilterSchema = z.object({
+  client: z.string().regex(CLIENT_PATTERN).optional(),
+  user_agent: z.string().min(1).max(500).optional(),
+  partial: z.enum(['true', 'false']).optional(),
+});
 
 export const analyticsParamsSchema = z.object({
   start: z.string().regex(/^\d+$/),
@@ -124,6 +135,8 @@ export const analyticsParamsSchema = z.object({
   entity: z.string().max(100).optional(),
   tags: z.string().max(500).optional(),
   ip: z.string().max(45).optional(),
+  ...downloadFilterSchema.shape,
+  group_by: z.enum(['file', 'client', 'user_agent']).optional(),
   limit: z.string().regex(/^(-1|\d+)$/).optional(),
   offset: z.string().regex(/^\d+$/).optional(),
 }).refine(data => parseInt(data.start, 10) <= parseInt(data.end, 10), {

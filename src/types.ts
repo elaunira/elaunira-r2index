@@ -1,12 +1,16 @@
 export interface Env {
   CACHE_MAX_AGE?: string;
   D1: D1Database;
+  // Which requests are recorded as downloads, per client or User-Agent: a JSON
+  // object, or the same as a JSON string. Unset keeps the built-in rule
+  // (a full GET, or a Range starting at byte 0). See src/download-counting.ts.
+  DOWNLOADS_COUNTING?: string | Record<string, unknown>;
   DOWNLOADS_RETENTION_DAYS?: string; // Days to keep download records (default: no limit)
   R2INDEX_READ_TOKEN?: string; // Optional: if empty or unset, read operations are public
   R2INDEX_WRITE_TOKEN: string;
   // R2 bucket bindings are resolved dynamically: a bucket name like "my-assets"
   // maps to a binding named "MY_ASSETS" (uppercased, hyphens replaced with underscores).
-  [key: string]: R2Bucket | D1Database | string | undefined;
+  [key: string]: R2Bucket | D1Database | string | Record<string, unknown> | undefined;
 }
 
 export interface Variables {
@@ -151,6 +155,12 @@ export interface DownloadRecord {
   hour_bucket: number;
   day_bucket: number;
   month_bucket: number;
+  /** Label of the tool that downloaded: its `client` parameter, or the name a counting rule gave it. */
+  client: string | null;
+  /** True when the recorded request asked for only part of the file. */
+  partial: boolean;
+  /** Bytes carried by the recorded response; null when unknown. */
+  bytes: number | null;
 }
 
 export interface CreateDownloadInput {
@@ -160,6 +170,9 @@ export interface CreateDownloadInput {
   remote_version?: string;
   ip_address: string;
   user_agent?: string;
+  client?: string | null;
+  partial?: boolean;
+  bytes?: number | null;
 }
 
 export type AnalyticsScale = 'hour' | 'day' | 'month';
@@ -217,4 +230,28 @@ export interface UserAgentStats {
   user_agent: string;
   downloads: number;
   unique_ips: number;
+}
+
+/** Downloads of one client label; `client` is null for downloads that carry none. */
+export interface ClientStats {
+  client: string | null;
+  downloads: number;
+  unique_ips: number;
+}
+
+/** A dimension other than the file that a time series can be broken down by. */
+export type AnalyticsGroupBy = 'client' | 'user_agent';
+
+export interface GroupDownloadStats {
+  /** The client label or User-Agent; null for downloads that carry none. */
+  key: string | null;
+  downloads: number;
+  unique_downloads: number;
+}
+
+export interface GroupedTimeSeriesBucket {
+  timestamp: number;
+  groups: GroupDownloadStats[];
+  total_downloads: number;
+  total_unique_downloads: number;
 }

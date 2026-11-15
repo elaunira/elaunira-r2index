@@ -429,3 +429,98 @@ describe('analyticsParamsSchema', () => {
     expect(result.success).toBe(true);
   });
 });
+
+describe('createDownloadSchema - client, partial and bytes', () => {
+  const validInput = {
+    bucket: 'my-bucket',
+    remote_path: '/uploads/documents',
+    remote_filename: 'report.pdf',
+    ip_address: '192.168.1.1',
+  };
+
+  it('accepts the three optional fields', () => {
+    const result = createDownloadSchema.safeParse({ ...validInput, client: 'osm-bypass-web', partial: true, bytes: 64 });
+    expect(result.success).toBe(true);
+    expect(result.data).toMatchObject({ client: 'osm-bypass-web', partial: true, bytes: 64 });
+  });
+
+  it('leaves them undefined when omitted', () => {
+    const result = createDownloadSchema.safeParse(validInput);
+    expect(result.success).toBe(true);
+    expect(result.data?.client).toBeUndefined();
+    expect(result.data?.partial).toBeUndefined();
+    expect(result.data?.bytes).toBeUndefined();
+  });
+
+  it.each(['rclone', 'osm-bypass-web', 'Tool_2.1', 'a', 'x'.repeat(64)])('accepts client %s', (client) => {
+    expect(createDownloadSchema.safeParse({ ...validInput, client }).success).toBe(true);
+  });
+
+  it.each(['', 'my tool', '-tool', 'tool/1.0', 'x'.repeat(65), '<b>'])('rejects client "%s"', (client) => {
+    expect(createDownloadSchema.safeParse({ ...validInput, client }).success).toBe(false);
+  });
+
+  it('rejects a partial flag that is not a boolean', () => {
+    expect(createDownloadSchema.safeParse({ ...validInput, partial: 'true' }).success).toBe(false);
+    expect(createDownloadSchema.safeParse({ ...validInput, partial: 1 }).success).toBe(false);
+  });
+
+  it('accepts zero bytes and rejects negative, fractional or textual bytes', () => {
+    expect(createDownloadSchema.safeParse({ ...validInput, bytes: 0 }).success).toBe(true);
+    expect(createDownloadSchema.safeParse({ ...validInput, bytes: 72229964805 }).success).toBe(true);
+    expect(createDownloadSchema.safeParse({ ...validInput, bytes: -1 }).success).toBe(false);
+    expect(createDownloadSchema.safeParse({ ...validInput, bytes: 1.5 }).success).toBe(false);
+    expect(createDownloadSchema.safeParse({ ...validInput, bytes: '64' }).success).toBe(false);
+  });
+});
+
+describe('analyticsParamsSchema - client, user_agent, partial and group_by', () => {
+  const validParams = {
+    start: '1704067200000',
+    end: '1706745600000',
+  };
+
+  it('accepts the filters and group_by together', () => {
+    const result = analyticsParamsSchema.safeParse({
+      ...validParams,
+      client: 'rclone',
+      user_agent: 'rclone/v1.70.1',
+      partial: 'true',
+      group_by: 'client',
+    });
+    expect(result.success).toBe(true);
+  });
+
+  it('accepts both partial values and rejects anything else', () => {
+    expect(analyticsParamsSchema.safeParse({ ...validParams, partial: 'true' }).success).toBe(true);
+    expect(analyticsParamsSchema.safeParse({ ...validParams, partial: 'false' }).success).toBe(true);
+    for (const partial of ['1', '0', 'yes', 'TRUE', '']) {
+      expect(analyticsParamsSchema.safeParse({ ...validParams, partial }).success).toBe(false);
+    }
+  });
+
+  it('accepts every group_by value and rejects anything else', () => {
+    for (const group_by of ['file', 'client', 'user_agent']) {
+      expect(analyticsParamsSchema.safeParse({ ...validParams, group_by }).success).toBe(true);
+    }
+    for (const group_by of ['ip', 'partial', '']) {
+      expect(analyticsParamsSchema.safeParse({ ...validParams, group_by }).success).toBe(false);
+    }
+  });
+
+  it('rejects a client that is not a valid label', () => {
+    for (const client of ['', 'my tool', 'x'.repeat(65)]) {
+      expect(analyticsParamsSchema.safeParse({ ...validParams, client }).success).toBe(false);
+    }
+  });
+
+  it('rejects an empty or oversized user_agent', () => {
+    expect(analyticsParamsSchema.safeParse({ ...validParams, user_agent: '' }).success).toBe(false);
+    expect(analyticsParamsSchema.safeParse({ ...validParams, user_agent: 'a'.repeat(501) }).success).toBe(false);
+    expect(analyticsParamsSchema.safeParse({ ...validParams, user_agent: 'a'.repeat(500) }).success).toBe(true);
+  });
+
+  it('still validates the period when filters are present', () => {
+    expect(analyticsParamsSchema.safeParse({ start: '2', end: '1', client: 'rclone' }).success).toBe(false);
+  });
+});

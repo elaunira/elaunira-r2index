@@ -1,9 +1,20 @@
 import { Context, Hono } from 'hono';
 import type { AnalyticsScale, Env, Variables } from '../types';
-import { getTimeSeries, getSummary, getDownloadsByIp, getUserAgentStats, getTopFiles, getFileDownloadCounts } from '../db/downloads';
+import {
+  getTimeSeries,
+  getGroupedTimeSeries,
+  getSummary,
+  getDownloadsByIp,
+  getUserAgentStats,
+  getClientStats,
+  getTopFiles,
+  getFileDownloadCounts,
+} from '../db/downloads';
+import type { FileFilter } from '../db/downloads';
 import { parseLimit } from '../db/queries';
 import { Errors, validationError } from '../errors';
-import { analyticsParamsSchema } from '../validation';
+import { analyticsParamsSchema, downloadFilterSchema } from '../validation';
+import type { AnalyticsParamsInput } from '../validation';
 
 const app = new Hono<{ Bindings: Env; Variables: Variables }>();
 
@@ -21,8 +32,29 @@ function getAnalyticsParams(c: Context) {
     entity: c.req.query('entity'),
     tags: c.req.query('tags'),
     ip: c.req.query('ip'),
+    client: c.req.query('client'),
+    user_agent: c.req.query('user_agent'),
+    partial: c.req.query('partial'),
+    group_by: c.req.query('group_by'),
     limit: c.req.query('limit'),
     offset: c.req.query('offset'),
+  };
+}
+
+/** The file and download filters shared by every aggregate endpoint. */
+function toFileFilter(data: AnalyticsParamsInput): FileFilter {
+  return {
+    bucket: data.bucket,
+    remote_path: data.remote_path,
+    remote_filename: data.remote_filename,
+    remote_version: data.remote_version,
+    category: data.category,
+    subcategory: data.subcategory,
+    entity: data.entity,
+    tags: data.tags,
+    client: data.client,
+    user_agent: data.user_agent,
+    partial: data.partial === undefined ? undefined : data.partial === 'true',
   };
 }
 
@@ -44,21 +76,39 @@ app.get('/timeseries', async (c) => {
     return c.json(validationError(parsed.error.flatten().fieldErrors), 400);
   }
 
-  const { start, end, scale, bucket, remote_path, remote_filename, remote_version, category, subcategory, entity, tags, limit } = parsed.data;
-  const filesLimit = parseLimit(limit, 100, 1000);
+  const { start, end, scale, group_by, limit } = parsed.data;
+  const period = { start: parseInt(start, 10), end: parseInt(end, 10) };
+  const itemsLimit = parseLimit(limit, 100, 1000);
+
+  // Broken down by client label or User-Agent instead of by file
+  if (group_by === 'client' || group_by === 'user_agent') {
+    const data = await getGroupedTimeSeries(
+      c.get('db'),
+      period.start,
+      period.end,
+      (scale || 'day') as AnalyticsScale,
+      toFileFilter(parsed.data),
+      group_by,
+      itemsLimit
+    );
+
+    setCacheHeaders(c);
+    return c.json({ buckets: data, period, scale: scale || 'day', group_by });
+  }
+
   const data = await getTimeSeries(
     c.get('db'),
-    parseInt(start, 10),
-    parseInt(end, 10),
+    period.start,
+    period.end,
     (scale || 'day') as AnalyticsScale,
-    { bucket, remote_path, remote_filename, remote_version, category, subcategory, entity, tags },
-    filesLimit
+    toFileFilter(parsed.data),
+    itemsLimit
   );
 
   setCacheHeaders(c);
   return c.json({
     buckets: data,
-    period: { start: parseInt(start, 10), end: parseInt(end, 10) },
+    period,
     scale: scale || 'day',
   });
 });
@@ -72,12 +122,12 @@ app.get('/summary', async (c) => {
     return c.json(validationError(parsed.error.flatten().fieldErrors), 400);
   }
 
-  const { start, end, bucket, remote_path, remote_filename, remote_version, category, subcategory, entity, tags } = parsed.data;
+  const { start, end } = parsed.data;
   const summary = await getSummary(
     c.get('db'),
     parseInt(start, 10),
     parseInt(end, 10),
-    { bucket, remote_path, remote_filename, remote_version, category, subcategory, entity, tags }
+    toFileFilter(parsed.data)
   );
 
   setCacheHeaders(c);
@@ -121,18 +171,43 @@ app.get('/user-agents', async (c) => {
     return c.json(validationError(parsed.error.flatten().fieldErrors), 400);
   }
 
-  const { start, end, bucket, remote_path, remote_filename, remote_version, category, subcategory, entity, tags, limit } = parsed.data;
+  const { start, end, limit } = parsed.data;
   const data = await getUserAgentStats(
     c.get('db'),
     parseInt(start, 10),
     parseInt(end, 10),
-    { bucket, remote_path, remote_filename, remote_version, category, subcategory, entity, tags },
+    toFileFilter(parsed.data),
     parseLimit(limit, 20, 100)
   );
 
   setCacheHeaders(c);
   return c.json({
     user_agents: data,
+    period: { start: parseInt(start, 10), end: parseInt(end, 10) },
+  });
+});
+
+// Get client stats (downloads per client label)
+app.get('/clients', async (c) => {
+  const params = getAnalyticsParams(c);
+  const parsed = analyticsParamsSchema.safeParse(params);
+
+  if (!parsed.success) {
+    return c.json(validationError(parsed.error.flatten().fieldErrors), 400);
+  }
+
+  const { start, end, limit } = parsed.data;
+  const data = await getClientStats(
+    c.get('db'),
+    parseInt(start, 10),
+    parseInt(end, 10),
+    toFileFilter(parsed.data),
+    parseLimit(limit, 20, 100)
+  );
+
+  setCacheHeaders(c);
+  return c.json({
+    clients: data,
     period: { start: parseInt(start, 10), end: parseInt(end, 10) },
   });
 });
@@ -151,13 +226,13 @@ app.get('/top-files', async (c) => {
     return c.json(validationError({ sort_by: ['sort_by must be downloads or unique_downloads'] }), 400);
   }
 
-  const { start, end, bucket, remote_path, remote_filename, remote_version, category, subcategory, entity, tags, limit, offset } = parsed.data;
+  const { start, end, limit, offset } = parsed.data;
 
   const result = await getTopFiles(
     c.get('db'),
     parseInt(start, 10),
     parseInt(end, 10),
-    { bucket, remote_path, remote_filename, remote_version, category, subcategory, entity, tags },
+    toFileFilter(parsed.data),
     sortBy,
     parseLimit(limit, 100, 1000),
     parseInt(offset || '0', 10)
@@ -188,12 +263,26 @@ app.get('/file/:id/downloads', async (c) => {
     return c.json(validationError({ start: ['start must be less than or equal to end'] }), 400);
   }
 
+  const filters = downloadFilterSchema.safeParse({
+    client: c.req.query('client'),
+    user_agent: c.req.query('user_agent'),
+    partial: c.req.query('partial'),
+  });
+  if (!filters.success) {
+    return c.json(validationError(filters.error.flatten().fieldErrors), 400);
+  }
+
   const result = await getFileDownloadCounts(
     c.get('db'),
     c.req.param('id'),
     startNum,
     endNum,
-    scale as AnalyticsScale
+    scale as AnalyticsScale,
+    {
+      client: filters.data.client,
+      user_agent: filters.data.user_agent,
+      partial: filters.data.partial === undefined ? undefined : filters.data.partial === 'true',
+    }
   );
 
   if (!result) {

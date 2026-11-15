@@ -1,7 +1,8 @@
 import { Hono } from 'hono';
 import type { Env, Variables } from '../types';
 import { getFileById, getFileByRemote } from '../db/queries';
-import { createDownload } from '../db/downloads';
+import { recordDownload } from '../db/downloads';
+import { getCountingConfig, isPartial, resolveCountingPolicy, sanitizeClient, shouldCount } from '../download-counting';
 import { Errors } from '../errors';
 import type { FileRecord } from '../types';
 
@@ -79,7 +80,7 @@ function getR2Bucket(env: Env, bucket: string): R2Bucket | null {
 }
 
 async function streamDownload(
-  c: { req: { header: (name: string) => string | undefined; method: string }; env: Env; get: (key: string) => any; json: (data: any, status: number) => Response },
+  c: { req: { header: (name: string) => string | undefined; query: (name: string) => string | undefined; method: string }; env: Env; get: (key: string) => any; json: (data: any, status: number) => Response },
   file: FileRecord,
 ): Promise<Response> {
   const r2Bucket = getR2Bucket(c.env, file.bucket);
@@ -121,19 +122,31 @@ async function streamDownload(
     body = fetched.body;
   }
 
-  // Record download only for GET (not HEAD) and only for full requests or a range starting at byte 0
-  if (!isHead && (!range || range.start === 0)) {
+  // HEAD is never recorded. For GET, the deployment's counting policy decides,
+  // by client label or User-Agent; unconfigured, it is a full request or a
+  // range starting at byte 0.
+  if (!isHead) {
     const ip = getClientIp(c);
     const userAgent = getClientUserAgent(c);
+    const client = sanitizeClient(c.req.query('client'));
+    const policy = resolveCountingPolicy(getCountingConfig(c.env), { client, userAgent });
 
-    await createDownload(c.get('db'), {
-      bucket: file.bucket,
-      remote_path: file.remote_path,
-      remote_filename: file.remote_filename,
-      remote_version: file.remote_version ?? undefined,
-      ip_address: ip,
-      user_agent: userAgent ?? undefined,
-    });
+    if (shouldCount(policy.count, range)) {
+      await recordDownload(c.get('db'), {
+        bucket: file.bucket,
+        remote_path: file.remote_path,
+        remote_filename: file.remote_filename,
+        remote_version: file.remote_version ?? undefined,
+        ip_address: ip,
+        user_agent: userAgent ?? undefined,
+        client: client ?? policy.client ?? null,
+        partial: policy.partial ?? isPartial(range, object!.size),
+        bytes: range ? range.end - range.start + 1 : object!.size,
+      }, {
+        // Requests without a known IP cannot be told apart, so they are not merged.
+        windowSeconds: ip === 'unknown' ? undefined : policy.windowSeconds,
+      });
+    }
   }
 
   const headers = new Headers();

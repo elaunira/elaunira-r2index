@@ -7,6 +7,9 @@ import type {
   AnalyticsSummary,
   DownloadsByIpResult,
   UserAgentStats,
+  ClientStats,
+  AnalyticsGroupBy,
+  GroupedTimeSeriesBucket,
 } from '../types';
 
 // ============================================================================
@@ -40,7 +43,14 @@ function getBucketColumn(scale: AnalyticsScale): string {
   }
 }
 
-interface FileFilter {
+/** Filters on the download itself; they need the columns added by migration 0003. */
+export interface DownloadFilter {
+  client?: string;
+  user_agent?: string;
+  partial?: boolean;
+}
+
+export interface FileFilter extends DownloadFilter {
   bucket?: string;
   remote_path?: string;
   remote_filename?: string;
@@ -49,6 +59,36 @@ interface FileFilter {
   subcategory?: string;
   entity?: string;
   tags?: string;
+}
+
+/** Conditions for the download filters, on `file_downloads` under the given column prefix. */
+function buildDownloadConditions(filter: DownloadFilter, prefix: string): { conditions: string[]; values: unknown[] } {
+  const conditions: string[] = [];
+  const values: unknown[] = [];
+
+  if (filter.client) {
+    conditions.push(`${prefix}client = ?`);
+    values.push(filter.client);
+  }
+  if (filter.user_agent) {
+    conditions.push(`${prefix}user_agent = ?`);
+    values.push(filter.user_agent);
+  }
+  if (filter.partial !== undefined) {
+    conditions.push(`${prefix}partial = ?`);
+    values.push(filter.partial ? 1 : 0);
+  }
+
+  return { conditions, values };
+}
+
+function toBucketValue(timestamp: number, scale: AnalyticsScale): number {
+  if (scale === 'month') {
+    const date = new Date(timestamp);
+    return date.getUTCFullYear() * 100 + (date.getUTCMonth() + 1);
+  }
+  const size = scale === 'hour' ? 3600000 : 86400000;
+  return Math.floor(timestamp / size) * size;
 }
 
 function buildFileConditions(filter: FileFilter): { conditions: string[]; values: unknown[]; needsFileJoin: boolean } {
@@ -72,6 +112,10 @@ function buildFileConditions(filter: FileFilter): { conditions: string[]; values
     conditions.push('d.remote_version = ?');
     values.push(filter.remote_version);
   }
+
+  const download = buildDownloadConditions(filter, 'd.');
+  conditions.push(...download.conditions);
+  values.push(...download.values);
 
   // File metadata filters (require JOIN with files table)
   if (filter.category) {
@@ -120,30 +164,89 @@ function buildFromClause(needsFileJoin: boolean): string {
 // Create Download
 // ============================================================================
 
-export async function createDownload(db: D1Database, input: CreateDownloadInput): Promise<DownloadRecord> {
-  const id = crypto.randomUUID();
-  const downloadedAt = Date.now();
-  const timeBuckets = computeBuckets(downloadedAt);
+const LEGACY_DOWNLOAD_COLUMNS = [
+  'id', 'bucket', 'remote_path', 'remote_filename', 'remote_version', 'ip_address', 'user_agent',
+  'downloaded_at', 'hour_bucket', 'day_bucket', 'month_bucket',
+] as const;
 
-  await db.prepare(`
-    INSERT INTO file_downloads (id, bucket, remote_path, remote_filename, remote_version, ip_address, user_agent, downloaded_at, hour_bucket, day_bucket, month_bucket)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+// Columns added by migration 0003.
+const DOWNLOAD_COLUMNS = [...LEGACY_DOWNLOAD_COLUMNS, 'client', 'partial', 'bytes'] as const;
+
+const DAY_MS = 86400000;
+
+/** D1 rejected a statement because the schema predates migration 0003. */
+function isMissingColumnError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /no such column|has no column named/i.test(message);
+}
+
+let warnedLegacySchema = false;
+
+/**
+ * Inserts one download row and reports whether it was written. With a window,
+ * the insert and the check for an earlier row from the same IP, for the same
+ * file and of the same full/partial class are one statement, so concurrent
+ * requests cannot each pass the check.
+ */
+async function insertDownload(
+  db: D1Database,
+  row: Record<string, unknown>,
+  columns: readonly string[],
+  windowSeconds: number | undefined,
+): Promise<boolean> {
+  const values = columns.map((column) => row[column]);
+  const placeholders = columns.map(() => '?').join(', ');
+
+  if (windowSeconds === undefined) {
+    const result = await db.prepare(`
+      INSERT INTO file_downloads (${columns.join(', ')})
+      VALUES (${placeholders})
+    `).bind(...values).run();
+    return result.meta.changes > 0;
+  }
+
+  const cutoff = (row.downloaded_at as number) - windowSeconds * 1000;
+  const hasPartial = columns.includes('partial');
+  // ip_address + day_bucket lead the condition so idx_downloads_ip_day serves the lookup.
+  const result = await db.prepare(`
+    INSERT INTO file_downloads (${columns.join(', ')})
+    SELECT ${placeholders}
+    WHERE NOT EXISTS (
+      SELECT 1 FROM file_downloads
+      WHERE ip_address = ? AND day_bucket >= ? AND downloaded_at > ?
+        AND bucket = ? AND remote_path = ? AND remote_filename = ? AND remote_version IS ?
+        ${hasPartial ? 'AND partial = ?' : ''}
+    )
   `).bind(
-    id,
-    input.bucket,
-    input.remote_path,
-    input.remote_filename,
-    input.remote_version ?? null,
-    input.ip_address,
-    input.user_agent ?? null,
-    downloadedAt,
-    timeBuckets.hour_bucket,
-    timeBuckets.day_bucket,
-    timeBuckets.month_bucket
+    ...values,
+    row.ip_address,
+    Math.floor(cutoff / DAY_MS) * DAY_MS,
+    cutoff,
+    row.bucket,
+    row.remote_path,
+    row.remote_filename,
+    row.remote_version,
+    ...(hasPartial ? [row.partial] : []),
   ).run();
+  return result.meta.changes > 0;
+}
 
-  return {
-    id,
+/**
+ * Records a download. With `windowSeconds`, nothing is written and null is
+ * returned when the same IP already has a download of the same file and
+ * full/partial class within that window.
+ *
+ * A database that has not run migration 0003 is still written to, without the
+ * client, partial and bytes columns.
+ */
+export async function recordDownload(
+  db: D1Database,
+  input: CreateDownloadInput,
+  options: { windowSeconds?: number } = {},
+): Promise<DownloadRecord | null> {
+  const downloadedAt = Date.now();
+  const record: DownloadRecord = {
+    id: crypto.randomUUID(),
     bucket: input.bucket,
     remote_path: input.remote_path,
     remote_filename: input.remote_filename,
@@ -151,8 +254,34 @@ export async function createDownload(db: D1Database, input: CreateDownloadInput)
     ip_address: input.ip_address,
     user_agent: input.user_agent ?? null,
     downloaded_at: downloadedAt,
-    ...timeBuckets,
+    ...computeBuckets(downloadedAt),
+    client: input.client ?? null,
+    partial: input.partial ?? false,
+    bytes: input.bytes ?? null,
   };
+  const row: Record<string, unknown> = { ...record, partial: record.partial ? 1 : 0 };
+
+  let inserted: boolean;
+  try {
+    inserted = await insertDownload(db, row, DOWNLOAD_COLUMNS, options.windowSeconds);
+  } catch (error) {
+    if (!isMissingColumnError(error)) throw error;
+    if (!warnedLegacySchema) {
+      warnedLegacySchema = true;
+      console.warn('file_downloads predates migration 0003: downloads are recorded without client, partial and bytes');
+    }
+    inserted = await insertDownload(db, row, LEGACY_DOWNLOAD_COLUMNS, options.windowSeconds);
+    record.client = null;
+    record.partial = false;
+    record.bytes = null;
+  }
+
+  return inserted ? record : null;
+}
+
+/** Records a download unconditionally. */
+export async function createDownload(db: D1Database, input: CreateDownloadInput): Promise<DownloadRecord> {
+  return (await recordDownload(db, input)) as DownloadRecord;
 }
 
 // ============================================================================
@@ -417,6 +546,106 @@ export async function getUserAgentStats(
 }
 
 // ============================================================================
+// Clients
+// ============================================================================
+
+/** Downloads per client label, most downloaded first. Downloads without a label are one entry with a null client. */
+export async function getClientStats(
+  db: D1Database,
+  start: number,
+  end: number,
+  filter: FileFilter,
+  limit: number
+): Promise<ClientStats[]> {
+  const { conditions, values, needsFileJoin } = buildFileConditions(filter);
+
+  conditions.push('d.downloaded_at >= ?');
+  conditions.push('d.downloaded_at <= ?');
+  values.push(start, end);
+
+  const whereClause = `WHERE ${conditions.join(' AND ')}`;
+  const fromClause = buildFromClause(needsFileJoin);
+
+  const query = `
+    SELECT d.client, COUNT(*) as downloads, COUNT(DISTINCT d.ip_address) as unique_ips
+    FROM ${fromClause}
+    ${whereClause}
+    GROUP BY d.client
+    ORDER BY downloads DESC, d.client
+    LIMIT ?
+  `;
+
+  const result = await db.prepare(query).bind(...values, limit).all<ClientStats>();
+  return result.results.map(r => ({ client: r.client, downloads: r.downloads, unique_ips: r.unique_ips }));
+}
+
+// ============================================================================
+// Time Series by client or User-Agent
+// ============================================================================
+
+/** Downloads per time bucket, broken down by client label or by User-Agent instead of by file. */
+export async function getGroupedTimeSeries(
+  db: D1Database,
+  start: number,
+  end: number,
+  scale: AnalyticsScale,
+  filter: FileFilter,
+  groupBy: AnalyticsGroupBy,
+  groupsLimit: number = 100
+): Promise<GroupedTimeSeriesBucket[]> {
+  const bucketCol = getBucketColumn(scale);
+  const groupCol = groupBy === 'client' ? 'd.client' : 'd.user_agent';
+  const { conditions, values, needsFileJoin } = buildFileConditions(filter);
+
+  conditions.push(`d.${bucketCol} >= ?`);
+  conditions.push(`d.${bucketCol} <= ?`);
+  values.push(toBucketValue(start, scale), toBucketValue(end, scale));
+
+  const whereClause = `WHERE ${conditions.join(' AND ')}`;
+  const fromClause = buildFromClause(needsFileJoin);
+
+  const groups = await db.prepare(`
+    SELECT
+      d.${bucketCol} as time_bucket,
+      ${groupCol} as group_key,
+      COUNT(*) as downloads,
+      COUNT(DISTINCT d.ip_address) as unique_downloads
+    FROM ${fromClause}
+    ${whereClause}
+    GROUP BY d.${bucketCol}, ${groupCol}
+    ORDER BY d.${bucketCol}, downloads DESC, ${groupCol}
+  `).bind(...values).all<{ time_bucket: number; group_key: string | null; downloads: number; unique_downloads: number }>();
+
+  // Distinct IPs span groups, so the per-bucket figure needs its own query.
+  const uniques = await db.prepare(`
+    SELECT d.${bucketCol} as time_bucket, COUNT(DISTINCT d.ip_address) as unique_downloads
+    FROM ${fromClause}
+    ${whereClause}
+    GROUP BY d.${bucketCol}
+  `).bind(...values).all<{ time_bucket: number; unique_downloads: number }>();
+
+  const buckets = new Map<number, GroupedTimeSeriesBucket>();
+  for (const row of groups.results) {
+    let bucket = buckets.get(row.time_bucket);
+    if (!bucket) {
+      bucket = { timestamp: row.time_bucket, groups: [], total_downloads: 0, total_unique_downloads: 0 };
+      buckets.set(row.time_bucket, bucket);
+    }
+    // Every group counts towards the total; only the top N are listed.
+    bucket.total_downloads += row.downloads;
+    if (groupsLimit === -1 || bucket.groups.length < groupsLimit) {
+      bucket.groups.push({ key: row.group_key, downloads: row.downloads, unique_downloads: row.unique_downloads });
+    }
+  }
+  for (const row of uniques.results) {
+    const bucket = buckets.get(row.time_bucket);
+    if (bucket) bucket.total_unique_downloads = row.unique_downloads;
+  }
+
+  return Array.from(buckets.values()).sort((a, b) => a.timestamp - b.timestamp);
+}
+
+// ============================================================================
 // Per-File Download Counts
 // ============================================================================
 
@@ -546,7 +775,8 @@ export async function getFileDownloadCounts(
   fileId: string,
   start: number,
   end: number,
-  scale: AnalyticsScale
+  scale: AnalyticsScale,
+  filter: DownloadFilter = {}
 ): Promise<FileDownloadCountResult | null> {
   // Look up the file's remote tuple
   const file = await db.prepare(
@@ -582,11 +812,15 @@ export async function getFileDownloadCounts(
   if (file.remote_version) bindings.push(file.remote_version);
   bindings.push(startBucket, endBucket);
 
+  const download = buildDownloadConditions(filter, '');
+  const downloadCondition = download.conditions.map((condition) => `AND ${condition}`).join(' ');
+  bindings.push(...download.values);
+
   const query = `
     SELECT ${bucketCol} as time_bucket, COUNT(*) as downloads, COUNT(DISTINCT ip_address) as unique_downloads
     FROM file_downloads
     WHERE bucket = ? AND remote_path = ? AND remote_filename = ? ${versionCondition}
-      AND ${bucketCol} >= ? AND ${bucketCol} <= ?
+      AND ${bucketCol} >= ? AND ${bucketCol} <= ? ${downloadCondition}
     GROUP BY ${bucketCol}
     ORDER BY ${bucketCol}
   `;

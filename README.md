@@ -105,6 +105,8 @@ wrangler d1 create my-r2index
 wrangler d1 migrations apply my-r2index --remote
 ```
 
+Run the same command after upgrading the package: a release can add a migration. Version 2.1.0 adds `0003`, which gives `file_downloads` the `client`, `partial` and `bytes` columns. A database that has not run it keeps working: downloads are still served and recorded, without those three columns, and every existing endpoint answers as before. Only the `client` and `partial` filters, `group_by=client` and `GET /analytics/clients` need the migration.
+
 ### 7. Set API tokens
 
 ```bash
@@ -146,6 +148,7 @@ See [`wrangler.example.jsonc`](wrangler.example.jsonc) for the full configuratio
 | Variable | Description | Default |
 |----------|-------------|---------|
 | `CACHE_MAX_AGE` | Cache-Control max-age in seconds. Set to `-1` to disable caching globally. | `60` |
+| `DOWNLOADS_COUNTING` | Which requests to `GET /download` are recorded as downloads, per client or User-Agent. A JSON object (or the same as a JSON string). See [Download Counting](#download-counting). | Full requests and ranges starting at byte 0 |
 | `DOWNLOADS_RETENTION_DAYS` | Days to keep download records before cleanup | `365` |
 | `R2INDEX_WRITE_TOKEN` | Bearer token for write operations (set via `wrangler secret put`) | Required |
 | `R2INDEX_READ_TOKEN` | Bearer token for read operations (set via `wrangler secret put`). If unset, read operations are public. The write token also grants read access. | Optional |
@@ -162,6 +165,60 @@ See [`wrangler.example.jsonc`](wrangler.example.jsonc) for the full configuratio
 All GET responses include a `Cache-Control` header. You can disable caching:
 - **Globally:** Set `CACHE_MAX_AGE=-1` to disable for all responses
 - **Per-request:** Add `?cache=false` to any GET request
+
+### Download Counting
+
+One download is rarely one HTTP request. A multi-connection downloader fetches a file as many ranges, a retry repeats a request, and a client that reads a format by byte ranges (a tile bundle, a Parquet file) only ever asks for parts of it. `DOWNLOADS_COUNTING` tells `GET /download` which of those requests to record, and lets the answer depend on who is asking.
+
+A policy has three fields, all optional:
+
+| Field | Values | Meaning |
+|-------|--------|---------|
+| `count` | `start` (default) | Record a request for the whole file, or for a range starting at byte 0 |
+| | `every` | Record every request, whatever the range |
+| | `none` | Record nothing |
+| `window_seconds` | 1 to 2678400 (31 days) | Record at most one download per IP address and file within this many seconds |
+| `partial` | `true`, `false` | Force the full/partial flag of the recorded download instead of deriving it from the range |
+
+`HEAD` requests are never recorded, nor are requests that fail (`404`, `416`).
+
+The configuration is a default policy and an ordered list of rules:
+
+```jsonc
+"vars": {
+  "DOWNLOADS_COUNTING": {
+    "default": { "count": "start", "window_seconds": 3600 },
+    "rules": [
+      // A multi-connection downloader: its first chunk is a range, but it fetches the whole file
+      { "match": { "user_agent": "rclone/*" }, "client": "rclone", "partial": false },
+      // A tool that reads byte ranges and identifies itself with ?client=
+      { "match": { "client": "tile-reader-*" }, "count": "every" },
+      // Crawlers
+      { "match": { "user_agent": "*bot*" }, "count": "none" }
+    ]
+  }
+}
+```
+
+- **Rules** are tried in order and the first match applies. A rule matches on `client`, on `user_agent`, or on both (then both must match). Fields the rule leaves out come from `default`, and fields `default` leaves out keep their built-in value.
+- **Patterns** are case-insensitive, and `*` is the only wildcard: `rclone/*` is a prefix, `*bot*` a substring, `curl` an exact value.
+- **`client`** in `match` is tested against the `client` query parameter of the request. A request without that parameter never matches such a rule.
+- **`user_agent`** is tested against the User-Agent, taken from `X-Forwarded-User-Agent` when a proxy in front of r2index sets it.
+- **`client` on a rule** names the traffic: it is stored as the download's client when the request sent no `client` parameter. This is how User-Agent families and self-declared clients end up in the same statistics.
+
+**The window** merges the requests of one download: with `window_seconds`, a request is not recorded when the same IP address already has a download of the same file in that period. Full and partial downloads are merged separately, so reading part of a file never hides a later full download. The check and the insert are a single statement, so the parallel connections of one client cannot each be recorded. Requests whose IP address is unknown are not merged.
+
+**What a recorded download holds**, besides the file, time, IP address and User-Agent:
+
+| Field | Meaning |
+|-------|---------|
+| `client` | The `client` parameter of the request, else the name given by the matching rule, else null. Letters, digits, `.`, `_` and `-`, at most 64 characters, starting with a letter or digit; any other value is ignored. |
+| `partial` | Whether the recorded request asked for only part of the file. A range covering the whole file, such as `bytes=0-`, is not partial. |
+| `bytes` | The number of bytes the recorded response carried: the file size for a full request, the range length otherwise. |
+
+With `count: "every"` and no window, each range request is one row with its own byte count, which gives exact figures for a client at the cost of one row per request.
+
+An invalid configuration is logged and ignored as a whole: the built-in policy applies and downloads keep working. Explicit records sent to `POST /downloads` are always stored, whatever the configuration.
 
 ## Data Model
 
@@ -523,7 +580,13 @@ GET /download/:id
 GET /download?bucket=...&remote_path=...&remote_filename=...&remote_version=...
 ```
 
-Streams a file from R2, records a download event for analytics, and returns the file content.
+Streams a file from R2 and returns its content. Whether the request is recorded as a download is decided by [Download Counting](#download-counting); by default a request for the whole file is, and so is a range starting at byte 0.
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `client` | string | No | Label of the tool making the request, such as `my-tool-web`. It selects a counting rule and is stored with the download, so that statistics can be broken down by client. |
+
+`Range` requests with a single range are honoured (`206`, or `416` when the range cannot be satisfied); a malformed or multi-range header is ignored and the whole file is served. `HEAD` returns the headers without a body and is never recorded.
 
 **By ID:**
 
@@ -537,7 +600,13 @@ curl "https://r2index.acme.com/download/550e8400-e29b-41d4-a716-446655440000"
 curl "https://r2index.acme.com/download?bucket=my-bucket&remote_path=acme/abuser&remote_filename=abuser.csv&remote_version=2026-02-03"
 ```
 
-**Response:** File content with appropriate `Content-Type`, `Content-Length`, `Content-Disposition`, and `ETag` headers.
+**With a client label and a range:**
+
+```bash
+curl -r 0-65535 "https://r2index.acme.com/download?bucket=my-bucket&remote_path=acme/abuser&remote_filename=abuser.csv&client=my-tool-web"
+```
+
+**Response:** File content with appropriate `Content-Type`, `Content-Length`, `Content-Disposition`, `ETag`, `Last-Modified` and `Accept-Ranges` headers, plus `Content-Range` for a range.
 
 Returns `404` if the file metadata or R2 object is not found.
 
@@ -570,6 +639,11 @@ Records a file download event for analytics tracking.
 | `remote_path` | string | Yes | Directory path in R2 |
 | `remote_version` | string | Yes | Version identifier |
 | `user_agent` | string | No | Client user agent string |
+| `client` | string | No | Label of the tool that downloaded (letters, digits, `.`, `_`, `-`; at most 64 characters) |
+| `partial` | boolean | No | Whether only part of the file was downloaded (default: `false`) |
+| `bytes` | integer | No | Number of bytes downloaded |
+
+A download recorded here is always stored: the [Download Counting](#download-counting) policy only applies to `GET /download`.
 
 **Example Request:**
 
@@ -601,7 +675,10 @@ curl -X POST "https://r2index.acme.com/downloads" \
   "downloaded_at": 1706918150000,
   "hour_bucket": 1706914800000,
   "day_bucket": 1706832000000,
-  "month_bucket": 202402
+  "month_bucket": 202402,
+  "client": null,
+  "partial": false,
+  "bytes": null
 }
 ```
 
@@ -619,9 +696,12 @@ Returns download counts over time, grouped by hour, day, or month.
 |-----------|------|----------|-------------|
 | `bucket` | string | No | Filter by bucket |
 | `category` | string | No | Filter by file category (requires JOIN with files table) |
+| `client` | string | No | Filter by client label |
 | `end` | integer | Yes | End timestamp (ms) |
 | `entity` | string | No | Filter by file entity (requires JOIN with files table) |
-| `limit` | integer | No | Max files per bucket (default: 100, max: 1000) |
+| `group_by` | string | No | What each bucket is broken down by: `file` (default), `client` or `user_agent` |
+| `limit` | integer | No | Max files (or groups) per bucket (default: 100, max: 1000) |
+| `partial` | string | No | `true` for partial downloads only, `false` for full downloads only |
 | `remote_filename` | string | No | Filter by remote filename |
 | `remote_path` | string | No | Filter by remote path |
 | `remote_version` | string | No | Filter by remote version |
@@ -629,6 +709,9 @@ Returns download counts over time, grouped by hour, day, or month.
 | `start` | integer | Yes | Start timestamp (ms) |
 | `subcategory` | string | No | Filter by file subcategory (requires JOIN with files table) |
 | `tags` | string | No | Filter by file tags (comma-separated, must have ALL; requires JOIN) |
+| `user_agent` | string | No | Filter by exact User-Agent |
+
+The `client`, `user_agent` and `partial` filters are accepted by every analytics endpoint except By IP, and can be combined with the file filters.
 
 **Example Request:**
 
@@ -675,6 +758,35 @@ curl "https://r2index.acme.com/analytics/timeseries?start=1704067200000&end=1706
 - `timestamp`: Start of the time bucket (e.g., for `scale=day`, midnight UTC of that day; for `scale=month`, YYYYMM integer like `202401`)
 - `id`: File ID from the index (null if file not in index)
 
+**Grouped by client or User-Agent:**
+
+```bash
+curl "https://r2index.acme.com/analytics/timeseries?start=1704067200000&end=1706745600000&group_by=client"
+```
+
+```json
+{
+  "scale": "day",
+  "group_by": "client",
+  "buckets": [
+    {
+      "timestamp": 1704067200000,
+      "groups": [
+        { "key": "rclone", "downloads": 90, "unique_downloads": 25 },
+        { "key": null, "downloads": 40, "unique_downloads": 18 },
+        { "key": "my-tool-web", "downloads": 20, "unique_downloads": 6 }
+      ],
+      "total_downloads": 150,
+      "total_unique_downloads": 45
+    }
+  ],
+  "period": { "start": 1704067200000, "end": 1706745600000 }
+}
+```
+
+- `key`: The client label or the User-Agent; null for downloads that have none
+- `total_unique_downloads` counts each IP address once, even when it appears in several groups
+
 ### Analytics: Summary
 
 ```
@@ -683,7 +795,7 @@ GET /analytics/summary
 
 Returns aggregate statistics for a time period.
 
-**Query Parameters:** Same as Time Series (`start`, `end`, `bucket`, `remote_path`, `remote_filename`, `remote_version`, `category`, `subcategory`, `entity`, `tags`).
+**Query Parameters:** Same as Time Series (`start`, `end`, `bucket`, `remote_path`, `remote_filename`, `remote_version`, `category`, `subcategory`, `entity`, `tags`, `client`, `user_agent`, `partial`).
 
 **Example Requests:**
 
@@ -759,7 +871,7 @@ GET /analytics/user-agents
 
 Returns download statistics grouped by user agent.
 
-**Query Parameters:** Same as Time Series (`start`, `end`, all file filters), plus `limit` (default: 20, max: 100).
+**Query Parameters:** Same as Time Series (`start`, `end`, all file and download filters), plus `limit` (default: 20, max: 100).
 
 **Example Request:**
 
@@ -778,6 +890,41 @@ curl "https://r2index.acme.com/analytics/user-agents?start=1704067200000&end=170
   "period": { "start": 1704067200000, "end": 1706745600000 }
 }
 ```
+
+### Analytics: Clients
+
+```
+GET /analytics/clients
+```
+
+Returns download statistics grouped by client label: the `client` parameter of each download, or the name its counting rule gave it (see [Download Counting](#download-counting)).
+
+**Query Parameters:** Same as Time Series (`start`, `end`, all file and download filters), plus `limit` (default: 20, max: 100).
+
+**Example Requests:**
+
+```bash
+# Which clients download the most
+curl "https://r2index.acme.com/analytics/clients?start=1704067200000&end=1706745600000"
+
+# Which clients read parts of files
+curl "https://r2index.acme.com/analytics/clients?start=1704067200000&end=1706745600000&partial=true"
+```
+
+**Response:**
+
+```json
+{
+  "clients": [
+    { "client": "rclone", "downloads": 500, "unique_ips": 234 },
+    { "client": null, "downloads": 320, "unique_ips": 190 },
+    { "client": "my-tool-web", "downloads": 120, "unique_ips": 80 }
+  ],
+  "period": { "start": 1704067200000, "end": 1706745600000 }
+}
+```
+
+- `client`: null groups the downloads that carry no client label
 
 ### Analytics: Top Files
 
@@ -847,6 +994,9 @@ Returns download counts for a single file, grouped by time bucket.
 | `start` | integer | Yes | Start timestamp (ms) |
 | `end` | integer | Yes | End timestamp (ms) |
 | `scale` | string | No | Time bucket: `hour`, `day`, `month` (default: `day`) |
+| `client` | string | No | Filter by client label |
+| `user_agent` | string | No | Filter by exact User-Agent |
+| `partial` | string | No | `true` for partial downloads only, `false` for full downloads only |
 
 **Example Request:**
 
@@ -965,12 +1115,15 @@ export default {
 | Column | Type | Description |
 |--------|------|-------------|
 | `bucket` | TEXT | S3/R2 bucket name |
+| `bytes` | INTEGER | Bytes carried by the recorded response (null when unknown) |
+| `client` | TEXT | Client label: the request's `client` parameter or the name given by a counting rule (null when none) |
 | `day_bucket` | INTEGER | Pre-computed day bucket for fast aggregation |
 | `downloaded_at` | INTEGER | Download timestamp (ms) |
 | `hour_bucket` | INTEGER | Pre-computed hour bucket for fast aggregation |
 | `id` | TEXT | Primary key (auto-generated UUID) |
 | `ip_address` | TEXT | Client IP address |
 | `month_bucket` | INTEGER | Pre-computed month bucket (YYYYMM format) |
+| `partial` | INTEGER | 1 when the recorded request asked for only part of the file, else 0 |
 | `remote_filename` | TEXT | Filename in R2 |
 | `remote_path` | TEXT | Path in R2 bucket |
 | `remote_version` | TEXT | Version identifier |

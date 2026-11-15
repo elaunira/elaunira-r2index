@@ -41,5 +41,15 @@
   "vars": {
     "CACHE_MAX_AGE": "60",
     "DOWNLOADS_RETENTION_DAYS": "365"
+    // Optional: which requests are recorded as downloads, per client or User-Agent
+    // (see "Download Counting" in the README). Without it, a request for the whole
+    // file or for a range starting at byte 0 is recorded.
+    // "DOWNLOADS_COUNTING": {
+    //   "default": { "count": "start", "window_seconds": 3600 },
+    //   "rules": [
+    //     { "match": { "user_agent": "rclone/*" }, "client": "rclone", "partial": false },
+    //     { "match": { "user_agent": "*bot*" }, "count": "none" }
+    //   ]
+    // }
   }
 }
