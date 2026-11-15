@@ -1,7 +1,12 @@
 import { defineWorkersConfig } from '@cloudflare/vitest-pool-workers/config';
+import { configDefaults } from 'vitest/config';
 
+// The default project: no IP hash secret, as in a deployment that does not hash
+// addresses. Tests that need one live in src/__tests__/hashed and run with
+// vitest.hashed.config.ts.
 export default defineWorkersConfig({
   test: {
+    exclude: [...configDefaults.exclude, 'src/__tests__/hashed/**'],
     poolOptions: {
       workers: {
         wrangler: { configPath: './wrangler.example.jsonc' },
@@ -21,6 +26,9 @@ export default defineWorkersConfig({
                 { match: { client: 'test-none-*' }, count: 'none' },
                 { match: { client: 'test-window-*' }, window_seconds: 3600 },
                 { match: { client: 'test-full-*' }, partial: false },
+                { match: { client: 'test-chunk-partial-*' }, count: 'every', partial: true, first_chunk_min_bytes: 10 },
+                { match: { client: 'test-chunk-window-*' }, window_seconds: 3600, first_chunk_min_bytes: 10 },
+                { match: { client: 'test-chunk-*' }, count: 'every', first_chunk_min_bytes: 10 },
                 { match: { client: 'test-both-*', user_agent: 'TestBoth/*' }, count: 'none' },
                 { match: { user_agent: 'TestTool/*' }, client: 'testtool', count: 'every' },
                 { match: { user_agent: 'TestBot/*' }, count: 'none' },

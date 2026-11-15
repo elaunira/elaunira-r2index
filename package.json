@@ -18,7 +18,7 @@
     "db:migrate:local": "wrangler d1 migrations apply r2index --local",
     "db:migrate:create": "wrangler d1 migrations create r2index",
     "db:migrate:list": "wrangler d1 migrations list r2index --remote",
-    "test": "vitest run",
+    "test": "vitest run && vitest run --config vitest.hashed.config.ts",
     "test:watch": "vitest"
   },
   "dependencies": {

@@ -48,6 +48,17 @@ export interface DownloadFilter {
   client?: string;
   user_agent?: string;
   partial?: boolean;
+  /**
+   * Count unique clients on the keyed hash of the IP address rather than on the
+   * address, so that downloads whose address was removed still count. Set by a
+   * deployment that hashes addresses; it needs the column added by migration 0004.
+   */
+  uniqueByHash?: boolean;
+}
+
+/** The expression unique clients are counted on, for `file_downloads` under the given column prefix. */
+function uniqueKey(filter: DownloadFilter, prefix: string): string {
+  return filter.uniqueByHash ? `COALESCE(${prefix}ip_hash, ${prefix}ip_address)` : `${prefix}ip_address`;
 }
 
 export interface FileFilter extends DownloadFilter {
@@ -164,29 +175,32 @@ function buildFromClause(needsFileJoin: boolean): string {
 // Create Download
 // ============================================================================
 
-const LEGACY_DOWNLOAD_COLUMNS = [
+// The columns of each schema generation, oldest first. A download is written
+// with the newest set the database accepts, so a deployment that upgraded the
+// library before running a migration keeps recording downloads.
+const BASE_DOWNLOAD_COLUMNS = [
   'id', 'bucket', 'remote_path', 'remote_filename', 'remote_version', 'ip_address', 'user_agent',
   'downloaded_at', 'hour_bucket', 'day_bucket', 'month_bucket',
 ] as const;
-
-// Columns added by migration 0003.
-const DOWNLOAD_COLUMNS = [...LEGACY_DOWNLOAD_COLUMNS, 'client', 'partial', 'bytes'] as const;
+const DOWNLOAD_COLUMNS_0003 = [...BASE_DOWNLOAD_COLUMNS, 'client', 'partial', 'bytes'] as const;
+const DOWNLOAD_COLUMNS_0004 = [...DOWNLOAD_COLUMNS_0003, 'ip_hash'] as const;
 
 const DAY_MS = 86400000;
 
-/** D1 rejected a statement because the schema predates migration 0003. */
-function isMissingColumnError(error: unknown): boolean {
+/** D1 rejected a statement because the schema predates the migration that added a column. */
+export function isMissingColumnError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
   return /no such column|has no column named/i.test(message);
 }
 
-let warnedLegacySchema = false;
+let warnedOutdatedSchema = false;
 
 /**
  * Inserts one download row and reports whether it was written. With a window,
- * the insert and the check for an earlier row from the same IP, for the same
- * file and of the same full/partial class are one statement, so concurrent
- * requests cannot each pass the check.
+ * the insert and the check for an earlier row from the same client, for the
+ * same file and of the same full/partial class are one statement, so concurrent
+ * requests cannot each pass the check. The client is its IP hash when the row
+ * carries one, so the check still works once addresses have been removed.
  */
 async function insertDownload(
   db: D1Database,
@@ -207,19 +221,21 @@ async function insertDownload(
 
   const cutoff = (row.downloaded_at as number) - windowSeconds * 1000;
   const hasPartial = columns.includes('partial');
-  // ip_address + day_bucket lead the condition so idx_downloads_ip_day serves the lookup.
+  const clientColumn = columns.includes('ip_hash') && row.ip_hash != null ? 'ip_hash' : 'ip_address';
+  // The client column and day_bucket lead the condition, so idx_downloads_ip_day
+  // or idx_downloads_ip_hash_day serves the lookup.
   const result = await db.prepare(`
     INSERT INTO file_downloads (${columns.join(', ')})
     SELECT ${placeholders}
     WHERE NOT EXISTS (
       SELECT 1 FROM file_downloads
-      WHERE ip_address = ? AND day_bucket >= ? AND downloaded_at > ?
+      WHERE ${clientColumn} = ? AND day_bucket >= ? AND downloaded_at > ?
         AND bucket = ? AND remote_path = ? AND remote_filename = ? AND remote_version IS ?
         ${hasPartial ? 'AND partial = ?' : ''}
     )
   `).bind(
     ...values,
-    row.ip_address,
+    row[clientColumn],
     Math.floor(cutoff / DAY_MS) * DAY_MS,
     cutoff,
     row.bucket,
@@ -233,16 +249,17 @@ async function insertDownload(
 
 /**
  * Records a download. With `windowSeconds`, nothing is written and null is
- * returned when the same IP already has a download of the same file and
- * full/partial class within that window.
+ * returned when the same client already has a download of the same file and
+ * full/partial class within that window. `ipHash` is the keyed hash of the
+ * address, for a deployment that hashes addresses.
  *
- * A database that has not run migration 0003 is still written to, without the
- * client, partial and bytes columns.
+ * A database that has not run the latest migrations is still written to,
+ * without the columns it lacks.
  */
 export async function recordDownload(
   db: D1Database,
   input: CreateDownloadInput,
-  options: { windowSeconds?: number } = {},
+  options: { windowSeconds?: number; ipHash?: string | null } = {},
 ): Promise<DownloadRecord | null> {
   const downloadedAt = Date.now();
   const record: DownloadRecord = {
@@ -259,29 +276,112 @@ export async function recordDownload(
     partial: input.partial ?? false,
     bytes: input.bytes ?? null,
   };
-  const row: Record<string, unknown> = { ...record, partial: record.partial ? 1 : 0 };
+  const row: Record<string, unknown> = { ...record, partial: record.partial ? 1 : 0, ip_hash: options.ipHash ?? null };
 
-  let inserted: boolean;
-  try {
-    inserted = await insertDownload(db, row, DOWNLOAD_COLUMNS, options.windowSeconds);
-  } catch (error) {
-    if (!isMissingColumnError(error)) throw error;
-    if (!warnedLegacySchema) {
-      warnedLegacySchema = true;
-      console.warn('file_downloads predates migration 0003: downloads are recorded without client, partial and bytes');
+  // Only a deployment that hashes addresses writes the column of migration 0004,
+  // so one that does not never depends on that migration.
+  const generations: readonly (readonly string[])[] = options.ipHash
+    ? [DOWNLOAD_COLUMNS_0004, DOWNLOAD_COLUMNS_0003, BASE_DOWNLOAD_COLUMNS]
+    : [DOWNLOAD_COLUMNS_0003, BASE_DOWNLOAD_COLUMNS];
+
+  for (const [index, columns] of generations.entries()) {
+    let inserted: boolean;
+    try {
+      inserted = await insertDownload(db, row, columns, options.windowSeconds);
+    } catch (error) {
+      if (!isMissingColumnError(error) || index === generations.length - 1) throw error;
+      if (!warnedOutdatedSchema) {
+        warnedOutdatedSchema = true;
+        console.warn('file_downloads predates the latest migration: downloads are recorded without the columns it adds');
+      }
+      continue;
     }
-    inserted = await insertDownload(db, row, LEGACY_DOWNLOAD_COLUMNS, options.windowSeconds);
-    record.client = null;
-    record.partial = false;
-    record.bytes = null;
+
+    if (columns === BASE_DOWNLOAD_COLUMNS) {
+      record.client = null;
+      record.partial = false;
+      record.bytes = null;
+    }
+    return inserted ? record : null;
   }
 
-  return inserted ? record : null;
+  return null;
 }
 
 /** Records a download unconditionally. */
-export async function createDownload(db: D1Database, input: CreateDownloadInput): Promise<DownloadRecord> {
-  return (await recordDownload(db, input)) as DownloadRecord;
+export async function createDownload(
+  db: D1Database,
+  input: CreateDownloadInput,
+  ipHash?: string | null,
+): Promise<DownloadRecord> {
+  return (await recordDownload(db, input, { ipHash })) as DownloadRecord;
+}
+
+// ============================================================================
+// Anonymisation
+// ============================================================================
+
+export interface AnonymizeResult {
+  /** Distinct addresses that were given a hash by this run. */
+  hashed_ips: number;
+  /** Downloads that were given a hash by this run. */
+  hashed_rows: number;
+  /** Downloads whose address was removed by this run. */
+  anonymized_rows: number;
+  /** False when addresses were left without a hash for a later run. */
+  complete: boolean;
+}
+
+const HASH_BATCH_SIZE = 100;
+const MAX_HASH_BATCHES = 50;
+
+/**
+ * Gives every download that lacks one the keyed hash of its address, then
+ * removes the address from downloads older than `retentionDays` (null keeps
+ * every address). An address is only ever removed from a row that has its hash,
+ * so unique clients stay countable. Safe to run repeatedly.
+ */
+export async function anonymizeDownloads(
+  db: D1Database,
+  hash: (ip: string) => Promise<string>,
+  retentionDays: number | null,
+): Promise<AnonymizeResult> {
+  let hashedIps = 0;
+  let hashedRows = 0;
+  let complete = false;
+
+  for (let batch = 0; batch < MAX_HASH_BATCHES; batch++) {
+    const pending = await db.prepare(`
+      SELECT DISTINCT ip_address FROM file_downloads
+      WHERE ip_hash IS NULL AND ip_address != ''
+      LIMIT ?
+    `).bind(HASH_BATCH_SIZE).all<{ ip_address: string }>();
+
+    if (pending.results.length === 0) {
+      complete = true;
+      break;
+    }
+
+    const updates = await Promise.all(pending.results.map(async ({ ip_address }) =>
+      db.prepare('UPDATE file_downloads SET ip_hash = ? WHERE ip_address = ? AND ip_hash IS NULL')
+        .bind(await hash(ip_address), ip_address)
+    ));
+    const results = await db.batch(updates);
+    hashedIps += pending.results.length;
+    hashedRows += results.reduce((sum, result) => sum + result.meta.changes, 0);
+  }
+
+  let anonymizedRows = 0;
+  if (retentionDays !== null) {
+    const cutoff = Date.now() - retentionDays * DAY_MS;
+    const result = await db.prepare(`
+      UPDATE file_downloads SET ip_address = ''
+      WHERE downloaded_at < ? AND ip_hash IS NOT NULL AND ip_address != ''
+    `).bind(cutoff).run();
+    anonymizedRows = result.meta.changes;
+  }
+
+  return { hashed_ips: hashedIps, hashed_rows: hashedRows, anonymized_rows: anonymizedRows, complete };
 }
 
 // ============================================================================
@@ -341,7 +441,7 @@ export async function getTimeSeries(
       d.remote_filename,
       d.remote_version,
       COUNT(*) as downloads,
-      COUNT(DISTINCT d.ip_address) as unique_downloads
+      COUNT(DISTINCT ${uniqueKey(filter, 'd.')}) as unique_downloads
     FROM ${fromClause}
     ${whereClause}
     GROUP BY d.${bucketCol}, d.bucket, d.remote_path, d.remote_filename, d.remote_version
@@ -384,7 +484,7 @@ export async function getTimeSeries(
 
   // Calculate unique downloads per bucket (need separate query since DISTINCT spans files)
   const uniqueQuery = `
-    SELECT d.${bucketCol} as bucket_val, COUNT(DISTINCT d.ip_address) as unique_downloads
+    SELECT d.${bucketCol} as bucket_val, COUNT(DISTINCT ${uniqueKey(filter, 'd.')}) as unique_downloads
     FROM ${fromClause}
     ${whereClause}
     GROUP BY d.${bucketCol}
@@ -430,7 +530,7 @@ export async function getSummary(
 
   // Get totals
   const totalsQuery = `
-    SELECT COUNT(*) as total, COUNT(DISTINCT d.ip_address) as unique_total
+    SELECT COUNT(*) as total, COUNT(DISTINCT ${uniqueKey(filter, 'd.')}) as unique_total
     FROM ${fromClause}
     ${whereClause}
   `;
@@ -467,10 +567,12 @@ export async function getDownloadsByIp(
   start: number,
   end: number,
   limit: number,
-  offset: number
+  offset: number,
+  ipHash?: string | null
 ): Promise<DownloadsByIpResult> {
-  const conditions = ['ip_address = ?', 'downloaded_at >= ?', 'downloaded_at <= ?'];
-  const values: unknown[] = [ip, start, end];
+  // With a hash, downloads whose address was removed are found too.
+  const conditions = [ipHash ? '(ip_address = ? OR ip_hash = ?)' : 'ip_address = ?', 'downloaded_at >= ?', 'downloaded_at <= ?'];
+  const values: unknown[] = ipHash ? [ip, ipHash, start, end] : [ip, start, end];
 
   const whereClause = `WHERE ${conditions.join(' AND ')}`;
 
@@ -522,7 +624,7 @@ export async function getUserAgentStats(
   const fromClause = buildFromClause(needsFileJoin);
 
   const query = `
-    SELECT d.user_agent, COUNT(*) as downloads, COUNT(DISTINCT d.ip_address) as unique_ips
+    SELECT d.user_agent, COUNT(*) as downloads, COUNT(DISTINCT ${uniqueKey(filter, 'd.')}) as unique_ips
     FROM ${fromClause}
     ${whereClause}
     GROUP BY d.user_agent
@@ -567,7 +669,7 @@ export async function getClientStats(
   const fromClause = buildFromClause(needsFileJoin);
 
   const query = `
-    SELECT d.client, COUNT(*) as downloads, COUNT(DISTINCT d.ip_address) as unique_ips
+    SELECT d.client, COUNT(*) as downloads, COUNT(DISTINCT ${uniqueKey(filter, 'd.')}) as unique_ips
     FROM ${fromClause}
     ${whereClause}
     GROUP BY d.client
@@ -609,7 +711,7 @@ export async function getGroupedTimeSeries(
       d.${bucketCol} as time_bucket,
       ${groupCol} as group_key,
       COUNT(*) as downloads,
-      COUNT(DISTINCT d.ip_address) as unique_downloads
+      COUNT(DISTINCT ${uniqueKey(filter, 'd.')}) as unique_downloads
     FROM ${fromClause}
     ${whereClause}
     GROUP BY d.${bucketCol}, ${groupCol}
@@ -618,7 +720,7 @@ export async function getGroupedTimeSeries(
 
   // Distinct IPs span groups, so the per-bucket figure needs its own query.
   const uniques = await db.prepare(`
-    SELECT d.${bucketCol} as time_bucket, COUNT(DISTINCT d.ip_address) as unique_downloads
+    SELECT d.${bucketCol} as time_bucket, COUNT(DISTINCT ${uniqueKey(filter, 'd.')}) as unique_downloads
     FROM ${fromClause}
     ${whereClause}
     GROUP BY d.${bucketCol}
@@ -733,7 +835,7 @@ export async function getTopFiles(
       d.remote_filename,
       d.remote_version,
       COUNT(*) as downloads,
-      COUNT(DISTINCT d.ip_address) as unique_downloads
+      COUNT(DISTINCT ${uniqueKey(filter, 'd.')}) as unique_downloads
     FROM ${fromClause}
     ${whereClause}
     GROUP BY d.bucket, d.remote_path, d.remote_filename, d.remote_version
@@ -817,7 +919,7 @@ export async function getFileDownloadCounts(
   bindings.push(...download.values);
 
   const query = `
-    SELECT ${bucketCol} as time_bucket, COUNT(*) as downloads, COUNT(DISTINCT ip_address) as unique_downloads
+    SELECT ${bucketCol} as time_bucket, COUNT(*) as downloads, COUNT(DISTINCT ${uniqueKey(filter, '')}) as unique_downloads
     FROM file_downloads
     WHERE bucket = ? AND remote_path = ? AND remote_filename = ? ${versionCondition}
       AND ${bucketCol} >= ? AND ${bucketCol} <= ? ${downloadCondition}

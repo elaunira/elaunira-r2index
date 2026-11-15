@@ -596,3 +596,92 @@ describe('GET /download - recorded details', () => {
     expect((await recordedDownloads())[0]).toMatchObject({ client: 'test-full-1', partial: 0, bytes: 5 });
   });
 });
+
+describe('GET /download - first chunk of a multi-connection transfer', () => {
+  // The "test-chunk-*" rules set first_chunk_min_bytes to 10 on a 20-byte object.
+
+  it('records a range from byte 0 of at least the first-chunk size as a full download', async () => {
+    await fetchAll({ client: 'test-chunk-1', range: 'bytes=0-9' });
+    await fetchAll({ client: 'test-chunk-1', range: 'bytes=0-14' });
+    expect(await recordedDownloads()).toMatchObject([
+      { partial: 0, bytes: 10 },
+      { partial: 0, bytes: 15 },
+    ]);
+  });
+
+  it('keeps a shorter range from byte 0 a partial read', async () => {
+    await fetchAll({ client: 'test-chunk-1', range: 'bytes=0-8' });
+    await fetchAll({ client: 'test-chunk-1', range: 'bytes=0-0' });
+    expect(await recordedDownloads()).toMatchObject([
+      { partial: 1, bytes: 9 },
+      { partial: 1, bytes: 1 },
+    ]);
+  });
+
+  it('keeps a range past byte 0 a partial read, whatever its size', async () => {
+    await fetchAll({ client: 'test-chunk-1', range: 'bytes=5-19' });
+    await fetchAll({ client: 'test-chunk-1', range: 'bytes=1-' });
+    expect(await recordedDownloads()).toMatchObject([
+      { partial: 1, bytes: 15 },
+      { partial: 1, bytes: 19 },
+    ]);
+  });
+
+  it('lets an explicit partial flag win over the first-chunk size', async () => {
+    await fetchAll({ client: 'test-chunk-partial-1', range: 'bytes=0-9' });
+    expect((await recordedDownloads())[0]).toMatchObject({ partial: 1, bytes: 10 });
+  });
+
+  it('applies no size rule to a client whose policy has none', async () => {
+    await fetchAll({ client: 'some-tool', range: 'bytes=0-9' });
+    expect((await recordedDownloads())[0]).toMatchObject({ partial: 1, bytes: 10 });
+  });
+
+  it('counts the parallel chunks of an unnamed downloader as one full download', async () => {
+    const client = 'test-chunk-window-1';
+    await Promise.all(['bytes=0-9', 'bytes=10-19'].map((range) => fetchAll({ client, ip: IP, range })));
+    await fetchAll({ client, ip: IP, range: 'bytes=0-9' });
+    // The same client then fetches the file in one request: still the same download.
+    await fetchAll({ client, ip: IP });
+    expect(await recordedDownloads()).toMatchObject([{ partial: 0, bytes: 10 }]);
+  });
+
+  it('still counts a header read by the same client as a partial read of its own', async () => {
+    const client = 'test-chunk-window-1';
+    await fetchAll({ client, ip: IP, range: 'bytes=0-3' });
+    await fetchAll({ client, ip: IP, range: 'bytes=0-9' });
+    await fetchAll({ client, ip: IP, range: 'bytes=0-3' });
+    const recorded = await recordedDownloads();
+    expect(recorded.map((row) => [row.partial, row.bytes])).toEqual([[1, 4], [0, 10]]);
+  });
+});
+
+describe('IP hashing is off without a secret', () => {
+  it('stores no hash with a download', async () => {
+    await fetchAll({ ip: IP });
+    const row = await env.D1.prepare('SELECT ip_address, ip_hash FROM file_downloads').first();
+    expect(row).toEqual({ ip_address: IP, ip_hash: null });
+  });
+
+  it('refuses to anonymize downloads', async () => {
+    await fetchAll({ ip: IP });
+    const response = await SELF.fetch('http://localhost/maintenance/anonymize-downloads', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${WRITE_TOKEN}` },
+    });
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({ error: 'IP_HASH_SECRET must be set to anonymize downloads' });
+    const row = await env.D1.prepare('SELECT ip_address, ip_hash FROM file_downloads').first();
+    expect(row).toEqual({ ip_address: IP, ip_hash: null });
+  });
+
+  it('requires the write token to anonymize downloads', async () => {
+    const anonymous = await SELF.fetch('http://localhost/maintenance/anonymize-downloads', { method: 'POST' });
+    expect(anonymous.status).toBe(401);
+    const reader = await SELF.fetch('http://localhost/maintenance/anonymize-downloads', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${READ_TOKEN}` },
+    });
+    expect([401, 403]).toContain(reader.status);
+  });
+});

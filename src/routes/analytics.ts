@@ -15,6 +15,7 @@ import { parseLimit } from '../db/queries';
 import { Errors, validationError } from '../errors';
 import { analyticsParamsSchema, downloadFilterSchema } from '../validation';
 import type { AnalyticsParamsInput } from '../validation';
+import { getIpHashSecret, hashIpFor } from '../ip-hash';
 
 const app = new Hono<{ Bindings: Env; Variables: Variables }>();
 
@@ -41,9 +42,13 @@ function getAnalyticsParams(c: Context) {
   };
 }
 
-/** The file and download filters shared by every aggregate endpoint. */
-function toFileFilter(data: AnalyticsParamsInput): FileFilter {
+/**
+ * The file and download filters shared by every aggregate endpoint. A deployment
+ * that hashes IP addresses counts unique clients on the hash.
+ */
+function toFileFilter(data: AnalyticsParamsInput, env: Env): FileFilter {
   return {
+    uniqueByHash: getIpHashSecret(env) !== null,
     bucket: data.bucket,
     remote_path: data.remote_path,
     remote_filename: data.remote_filename,
@@ -87,7 +92,7 @@ app.get('/timeseries', async (c) => {
       period.start,
       period.end,
       (scale || 'day') as AnalyticsScale,
-      toFileFilter(parsed.data),
+      toFileFilter(parsed.data, c.env),
       group_by,
       itemsLimit
     );
@@ -101,7 +106,7 @@ app.get('/timeseries', async (c) => {
     period.start,
     period.end,
     (scale || 'day') as AnalyticsScale,
-    toFileFilter(parsed.data),
+    toFileFilter(parsed.data, c.env),
     itemsLimit
   );
 
@@ -127,7 +132,7 @@ app.get('/summary', async (c) => {
     c.get('db'),
     parseInt(start, 10),
     parseInt(end, 10),
-    toFileFilter(parsed.data)
+    toFileFilter(parsed.data, c.env)
   );
 
   setCacheHeaders(c);
@@ -155,7 +160,8 @@ app.get('/by-ip', async (c) => {
     parseInt(start, 10),
     parseInt(end, 10),
     parseLimit(limit, 100, 1000),
-    parseInt(offset || '0', 10)
+    parseInt(offset || '0', 10),
+    await hashIpFor(c.env, ip)
   );
 
   setCacheHeaders(c);
@@ -176,7 +182,7 @@ app.get('/user-agents', async (c) => {
     c.get('db'),
     parseInt(start, 10),
     parseInt(end, 10),
-    toFileFilter(parsed.data),
+    toFileFilter(parsed.data, c.env),
     parseLimit(limit, 20, 100)
   );
 
@@ -201,7 +207,7 @@ app.get('/clients', async (c) => {
     c.get('db'),
     parseInt(start, 10),
     parseInt(end, 10),
-    toFileFilter(parsed.data),
+    toFileFilter(parsed.data, c.env),
     parseLimit(limit, 20, 100)
   );
 
@@ -232,7 +238,7 @@ app.get('/top-files', async (c) => {
     c.get('db'),
     parseInt(start, 10),
     parseInt(end, 10),
-    toFileFilter(parsed.data),
+    toFileFilter(parsed.data, c.env),
     sortBy,
     parseLimit(limit, 100, 1000),
     parseInt(offset || '0', 10)
@@ -282,6 +288,7 @@ app.get('/file/:id/downloads', async (c) => {
       client: filters.data.client,
       user_agent: filters.data.user_agent,
       partial: filters.data.partial === undefined ? undefined : filters.data.partial === 'true',
+      uniqueByHash: getIpHashSecret(c.env) !== null,
     }
   );
 

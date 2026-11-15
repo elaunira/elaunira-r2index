@@ -3,6 +3,7 @@ import type { Env, Variables } from '../types';
 import { getFileById, getFileByRemote } from '../db/queries';
 import { recordDownload } from '../db/downloads';
 import { getCountingConfig, isPartial, resolveCountingPolicy, sanitizeClient, shouldCount } from '../download-counting';
+import { hashIpFor } from '../ip-hash';
 import { Errors } from '../errors';
 import type { FileRecord } from '../types';
 
@@ -140,11 +141,12 @@ async function streamDownload(
         ip_address: ip,
         user_agent: userAgent ?? undefined,
         client: client ?? policy.client ?? null,
-        partial: policy.partial ?? isPartial(range, object!.size),
+        partial: policy.partial ?? isPartial(range, object!.size, policy.firstChunkMinBytes),
         bytes: range ? range.end - range.start + 1 : object!.size,
       }, {
         // Requests without a known IP cannot be told apart, so they are not merged.
         windowSeconds: ip === 'unknown' ? undefined : policy.windowSeconds,
+        ipHash: await hashIpFor(c.env, ip),
       });
     }
   }

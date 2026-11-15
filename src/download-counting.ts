@@ -14,6 +14,11 @@ export interface CountingPolicy {
   windowSeconds?: number;
   /** Forces the full/partial classification instead of deriving it from the requested range. */
   partial?: boolean;
+  /**
+   * A range starting at byte 0 that carries at least this many bytes is the first
+   * chunk of a multi-connection transfer of the whole file, not a partial read.
+   */
+  firstChunkMinBytes?: number;
   /** Name stored as the client when the request did not send a `client` parameter. */
   client?: string;
 }
@@ -44,6 +49,7 @@ const policyShape = {
   count: z.enum(['start', 'every', 'none']).optional(),
   window_seconds: z.number().int().positive().max(MAX_WINDOW_SECONDS).optional(),
   partial: z.boolean().optional(),
+  first_chunk_min_bytes: z.number().int().positive().optional(),
 };
 
 const ruleSchema = z.strictObject({
@@ -64,7 +70,13 @@ export const countingConfigSchema = z.strictObject({
   rules: z.array(ruleSchema).max(100).optional(),
 });
 
-type PolicyInput = { count?: CountMode; window_seconds?: number; partial?: boolean; client?: string };
+type PolicyInput = {
+  count?: CountMode;
+  window_seconds?: number;
+  partial?: boolean;
+  first_chunk_min_bytes?: number;
+  client?: string;
+};
 
 /** Behaviour when nothing is configured: the rule r2index has always applied. */
 const BUILT_IN_POLICY: CountingPolicy = { count: 'start' };
@@ -79,6 +91,7 @@ function toPolicy(input: PolicyInput): Partial<CountingPolicy> {
   if (input.count !== undefined) policy.count = input.count;
   if (input.window_seconds !== undefined) policy.windowSeconds = input.window_seconds;
   if (input.partial !== undefined) policy.partial = input.partial;
+  if (input.first_chunk_min_bytes !== undefined) policy.firstChunkMinBytes = input.first_chunk_min_bytes;
   if (input.client !== undefined) policy.client = input.client;
   return policy;
 }
@@ -164,9 +177,18 @@ export function shouldCount(count: CountMode, range: ByteRange | null): boolean 
   return range === null || range.start === 0;
 }
 
-/** Whether a served range leaves out part of an object of `size` bytes. */
-export function isPartial(range: ByteRange | null, size: number): boolean {
-  return range !== null && (range.start > 0 || range.end < size - 1);
+/**
+ * Whether a served range is a partial read of an object of `size` bytes. A range
+ * leaving nothing out is not. Nor is a range from byte 0 of at least
+ * `firstChunkMinBytes`: a multi-connection downloader fetches a whole file as
+ * such chunks, and only its first one is ever recorded, whereas a tool that reads
+ * part of a file starts with a header of a few bytes or kilobytes.
+ */
+export function isPartial(range: ByteRange | null, size: number, firstChunkMinBytes?: number): boolean {
+  if (range === null) return false;
+  if (range.start > 0) return true;
+  if (range.end >= size - 1) return false;
+  return firstChunkMinBytes === undefined || range.end - range.start + 1 < firstChunkMinBytes;
 }
 
 /** A `client` request parameter, or null when it is absent or not a valid label. */

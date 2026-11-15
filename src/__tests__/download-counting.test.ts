@@ -304,3 +304,65 @@ describe('sanitizeClient', () => {
     expect(sanitizeClient(null)).toBeNull();
   });
 });
+
+describe('first_chunk_min_bytes', () => {
+  it('is accepted on the default and on a rule', () => {
+    const config = parseCountingConfig({
+      default: { first_chunk_min_bytes: 1048576 },
+      rules: [{ match: { client: 'small-chunks' }, first_chunk_min_bytes: 65536 }],
+    });
+    expect(resolveCountingPolicy(config, anonymous)).toEqual({ count: 'start', firstChunkMinBytes: 1048576 });
+    expect(resolveCountingPolicy(config, { client: 'small-chunks', userAgent: null })).toEqual({
+      count: 'start',
+      firstChunkMinBytes: 65536,
+    });
+  });
+
+  it('is absent unless configured', () => {
+    expect(resolveCountingPolicy(parseCountingConfig({ default: { count: 'every' } }), anonymous).firstChunkMinBytes).toBeUndefined();
+  });
+
+  it.each([
+    ['zero', 0],
+    ['a negative size', -1],
+    ['a fractional size', 1.5],
+    ['a size given as a string', '1048576'],
+  ])('rejects %s', (_label, value) => {
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const config = parseCountingConfig({ default: { count: 'every', first_chunk_min_bytes: value } });
+    expect(resolveCountingPolicy(config, anonymous)).toEqual({ count: 'start' });
+    expect(logged).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('isPartial with a first-chunk size', () => {
+  const size = 1000;
+
+  it('takes a range from byte 0 of at least that size as a full download', () => {
+    expect(isPartial({ start: 0, end: 99 }, size, 100)).toBe(false);
+    expect(isPartial({ start: 0, end: 499 }, size, 100)).toBe(false);
+  });
+
+  it('keeps a shorter range from byte 0 partial', () => {
+    expect(isPartial({ start: 0, end: 98 }, size, 100)).toBe(true);
+    expect(isPartial({ start: 0, end: 0 }, size, 100)).toBe(true);
+  });
+
+  it('keeps a range that does not start at byte 0 partial, whatever its size', () => {
+    expect(isPartial({ start: 1, end: 999 }, size, 100)).toBe(true);
+    expect(isPartial({ start: 500, end: 999 }, size, 100)).toBe(true);
+  });
+
+  it('does not change a request for the whole object', () => {
+    expect(isPartial(null, size, 100)).toBe(false);
+    expect(isPartial({ start: 0, end: 999 }, size, 100)).toBe(false);
+    // An object smaller than the first-chunk size, read entirely or not.
+    expect(isPartial({ start: 0, end: 49 }, 50, 100)).toBe(false);
+    expect(isPartial({ start: 0, end: 48 }, 50, 100)).toBe(true);
+  });
+
+  it('applies no size rule when none is given', () => {
+    expect(isPartial({ start: 0, end: 998 }, size)).toBe(true);
+    expect(isPartial({ start: 0, end: 998 }, size, undefined)).toBe(true);
+  });
+});

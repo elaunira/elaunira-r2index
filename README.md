@@ -107,6 +107,8 @@ wrangler d1 migrations apply my-r2index --remote
 
 Run the same command after upgrading the package: a release can add a migration. Version 2.1.0 adds `0003`, which gives `file_downloads` the `client`, `partial` and `bytes` columns. A database that has not run it keeps working: downloads are still served and recorded, without those three columns, and every existing endpoint answers as before. Only the `client` and `partial` filters, `group_by=client` and `GET /analytics/clients` need the migration.
 
+Version 2.2.0 adds `0004`, which gives `file_downloads` an `ip_hash` column. It is only used by a deployment that sets `IP_HASH_SECRET` (see [IP Address Hashing](#ip-address-hashing)); apply the migration before setting that secret. Without the secret nothing reads or writes the column, so a database that stopped at `0003` is unaffected.
+
 ### 7. Set API tokens
 
 ```bash
@@ -149,7 +151,9 @@ See [`wrangler.example.jsonc`](wrangler.example.jsonc) for the full configuratio
 |----------|-------------|---------|
 | `CACHE_MAX_AGE` | Cache-Control max-age in seconds. Set to `-1` to disable caching globally. | `60` |
 | `DOWNLOADS_COUNTING` | Which requests to `GET /download` are recorded as downloads, per client or User-Agent. A JSON object (or the same as a JSON string). See [Download Counting](#download-counting). | Full requests and ranges starting at byte 0 |
-| `DOWNLOADS_RETENTION_DAYS` | Days to keep download records before cleanup | `365` |
+| `DOWNLOADS_IP_RETENTION_DAYS` | Days after which the maintenance job removes the IP address of a download, keeping its hash. Needs `IP_HASH_SECRET`. `0` removes every address at each run. | Addresses are kept |
+| `DOWNLOADS_RETENTION_DAYS` | Days to keep download records before cleanup | `365` for the cleanup endpoint; nothing is deleted by `runMaintenance` when unset |
+| `IP_HASH_SECRET` | Secret that client IP addresses are hashed with (set via `wrangler secret put`). When set, every download also stores the hash and unique clients are counted on it. See [IP Address Hashing](#ip-address-hashing). | Optional |
 | `R2INDEX_WRITE_TOKEN` | Bearer token for write operations (set via `wrangler secret put`) | Required |
 | `R2INDEX_READ_TOKEN` | Bearer token for read operations (set via `wrangler secret put`). If unset, read operations are public. The write token also grants read access. | Optional |
 
@@ -179,6 +183,7 @@ A policy has three fields, all optional:
 | | `none` | Record nothing |
 | `window_seconds` | 1 to 2678400 (31 days) | Record at most one download per IP address and file within this many seconds |
 | `partial` | `true`, `false` | Force the full/partial flag of the recorded download instead of deriving it from the range |
+| `first_chunk_min_bytes` | A size in bytes | Record a range starting at byte 0 of at least this size as a full download: it is the first chunk of a multi-connection transfer |
 
 `HEAD` requests are never recorded, nor are requests that fail (`404`, `416`).
 
@@ -187,10 +192,10 @@ The configuration is a default policy and an ordered list of rules:
 ```jsonc
 "vars": {
   "DOWNLOADS_COUNTING": {
-    "default": { "count": "start", "window_seconds": 3600 },
+    "default": { "count": "start", "window_seconds": 3600, "first_chunk_min_bytes": 1048576 },
     "rules": [
-      // A multi-connection downloader: its first chunk is a range, but it fetches the whole file
-      { "match": { "user_agent": "rclone/*" }, "client": "rclone", "partial": false },
+      // Name a User-Agent family, so its downloads can be told apart in the statistics
+      { "match": { "user_agent": "rclone/*" }, "client": "rclone" },
       // A tool that reads byte ranges and identifies itself with ?client=
       { "match": { "client": "tile-reader-*" }, "count": "every" },
       // Crawlers
@@ -216,9 +221,31 @@ The configuration is a default policy and an ordered list of rules:
 | `partial` | Whether the recorded request asked for only part of the file. A range covering the whole file, such as `bytes=0-`, is not partial. |
 | `bytes` | The number of bytes the recorded response carried: the file size for a full request, the range length otherwise. |
 
+**Multi-connection downloads.** A tool such as rclone or aria2 fetches one file as many ranges in parallel. Under `count: "start"` only the chunk starting at byte 0 is recorded, and by default it is a partial read like any other range. `first_chunk_min_bytes` tells the two apart by size: a tool that reads part of a file starts with a header of a few bytes or kilobytes, whereas a download chunk is megabytes long. With `"first_chunk_min_bytes": 1048576`, a range from byte 0 of 1 MiB or more is recorded as a full download, whichever tool sent it. A range that does not start at byte 0 is always partial, and an explicit `partial` on a rule wins over the size.
+
 With `count: "every"` and no window, each range request is one row with its own byte count, which gives exact figures for a client at the cost of one row per request.
 
 An invalid configuration is logged and ignored as a whole: the built-in policy applies and downloads keep working. Explicit records sent to `POST /downloads` are always stored, whatever the configuration.
+
+### IP Address Hashing
+
+Counting unique clients needs something that is the same for every download of one client. By default that is the IP address, which then has to be kept for as long as the figures are wanted. A deployment that sets `IP_HASH_SECRET` can drop the address and keep the count exact:
+
+- Every download stores, next to the address, an HMAC-SHA-256 of it under the secret (`ip_hash`, 32 hexadecimal characters). The same address always gives the same hash.
+- Unique clients are counted on the hash in every analytics endpoint, so a download whose address has been removed still counts, and a client seen before and after the removal counts once.
+- The [maintenance job](#maintenance-anonymize-downloads) gives a hash to downloads recorded before the secret was set, and removes the address of downloads older than `DOWNLOADS_IP_RETENTION_DAYS`. An address is only removed from a row that has its hash.
+- The de-duplication window and `GET /analytics/by-ip` use the hash too, so both keep working on downloads without an address.
+
+To enable it: apply migration `0004`, set the secret, then run the maintenance job once (or wait for its schedule) so existing downloads get their hash. Until that first run, a client with both hashed and unhashed downloads is counted twice.
+
+```bash
+wrangler d1 migrations apply my-r2index --remote
+openssl rand -hex 32 | wrangler secret put IP_HASH_SECRET
+```
+
+Keep the secret: with another one, the same address gets another hash, and unique counts no longer connect downloads recorded before and after the change.
+
+A keyed hash is pseudonymous, not anonymous. Nobody can turn a hash back into an address without the secret, but whoever holds the secret can test whether a given address matches a hash. Say so in your privacy notice.
 
 ## Data Model
 
@@ -1046,9 +1073,49 @@ curl -X POST "https://r2index.acme.com/maintenance/cleanup-downloads" \
 }
 ```
 
-**Cloudflare Cron Trigger Example:**
+Unlike this endpoint, [`runMaintenance`](#scheduled-maintenance) deletes nothing unless `DOWNLOADS_RETENTION_DAYS` is set.
 
-Add to your `wrangler.jsonc`:
+### Maintenance: Anonymize Downloads
+
+```
+POST /maintenance/anonymize-downloads
+```
+
+For a deployment that [hashes IP addresses](#ip-address-hashing). Gives every download that lacks one the hash of its address, then removes the address from downloads older than `DOWNLOADS_IP_RETENTION_DAYS`. Without that variable only the hashes are added. It is safe to call repeatedly.
+
+**Example Request:**
+
+```bash
+curl -X POST "https://r2index.acme.com/maintenance/anonymize-downloads" \
+  -H "Authorization: Bearer <token>"
+```
+
+**Response:**
+
+```json
+{
+  "hashed_ips": 2810,
+  "hashed_rows": 44182,
+  "anonymized_rows": 0,
+  "complete": true,
+  "ip_retention_days": 365
+}
+```
+
+- `hashed_ips` / `hashed_rows`: distinct addresses and downloads that received a hash in this call
+- `anonymized_rows`: downloads whose address was removed in this call
+- `complete`: `false` when addresses were left without a hash; call again (one call hashes up to 5,000 distinct addresses)
+
+Returns `400` when `IP_HASH_SECRET` is not set or `DOWNLOADS_IP_RETENTION_DAYS` is not a whole number, and `409` when migration `0004` has not been applied.
+
+### Scheduled Maintenance
+
+`runMaintenance` runs both jobs from a [Cron Trigger](https://developers.cloudflare.com/workers/configuration/cron-triggers/), each only if it is configured:
+
+- with `IP_HASH_SECRET`: anonymize downloads, as the endpoint above does;
+- with `DOWNLOADS_RETENTION_DAYS`: delete downloads older than that. Nothing is deleted when the variable is not set.
+
+Add a trigger to your `wrangler.jsonc`:
 
 ```jsonc
 {
@@ -1058,15 +1125,17 @@ Add to your `wrangler.jsonc`:
 }
 ```
 
-Then handle the scheduled event in your worker:
+Then export a `scheduled` handler next to the API in your entry point:
 
 ```typescript
+import app, { runMaintenance } from '@elaunira/r2index';
+import type { Env } from '@elaunira/r2index/types';
+
 export default {
-  async scheduled(event: ScheduledEvent, env: Env, ctx: ExecutionContext) {
-    const deleted = await cleanupOldDownloads(env.DB, parseInt(env.DOWNLOADS_RETENTION_DAYS || '365', 10));
-    console.log(`Cleanup: deleted ${deleted} old download records`);
+  fetch: app.fetch,
+  scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext) {
+    ctx.waitUntil(runMaintenance(env));
   },
-  // ... fetch handler
 };
 ```
 
@@ -1121,7 +1190,8 @@ export default {
 | `downloaded_at` | INTEGER | Download timestamp (ms) |
 | `hour_bucket` | INTEGER | Pre-computed hour bucket for fast aggregation |
 | `id` | TEXT | Primary key (auto-generated UUID) |
-| `ip_address` | TEXT | Client IP address |
+| `ip_address` | TEXT | Client IP address; empty once removed by the anonymization job |
+| `ip_hash` | TEXT | Keyed hash of the client IP address (null unless `IP_HASH_SECRET` is set) |
 | `month_bucket` | INTEGER | Pre-computed month bucket (YYYYMM format) |
 | `partial` | INTEGER | 1 when the recorded request asked for only part of the file, else 0 |
 | `remote_filename` | TEXT | Filename in R2 |
@@ -1133,7 +1203,7 @@ export default {
 - Time bucket range scans: `(hour_bucket)`, `(day_bucket)`, `(month_bucket)`
 - Time-first composite (global analytics): `(day_bucket, bucket, remote_path, remote_filename, remote_version)`, etc.
 - File-first composite (per-file lookups): `(bucket, remote_path, remote_filename, remote_version, day_bucket)`, etc.
-- IP lookups: `(ip_address, day_bucket)`
+- IP lookups: `(ip_address, day_bucket)`, `(ip_hash, day_bucket)`
 
 ## Development
 

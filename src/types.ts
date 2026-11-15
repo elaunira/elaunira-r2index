@@ -5,7 +5,14 @@ export interface Env {
   // object, or the same as a JSON string. Unset keeps the built-in rule
   // (a full GET, or a Range starting at byte 0). See src/download-counting.ts.
   DOWNLOADS_COUNTING?: string | Record<string, unknown>;
+  // Days after which the IP address of a download is removed by the maintenance
+  // job, its hash being kept. Needs IP_HASH_SECRET.
+  DOWNLOADS_IP_RETENTION_DAYS?: string;
   DOWNLOADS_RETENTION_DAYS?: string; // Days to keep download records (default: no limit)
+  // Secret that client IP addresses are hashed with (HMAC-SHA-256). When set,
+  // every download also stores the hash and unique clients are counted on it.
+  // Needs migration 0004. Changing it breaks the continuity of unique counts.
+  IP_HASH_SECRET?: string;
   R2INDEX_READ_TOKEN?: string; // Optional: if empty or unset, read operations are public
   R2INDEX_WRITE_TOKEN: string;
   // R2 bucket bindings are resolved dynamically: a bucket name like "my-assets"
