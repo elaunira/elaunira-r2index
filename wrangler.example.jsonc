@@ -34,7 +34,9 @@
     }
   },
   // R2INDEX_WRITE_TOKEN (required): wrangler secret put R2INDEX_WRITE_TOKEN
-  // R2INDEX_READ_TOKEN (optional, if unset read operations are public): wrangler secret put R2INDEX_READ_TOKEN
+  // R2INDEX_READ_TOKEN (token for read operations): wrangler secret put R2INDEX_READ_TOKEN
+  //   Without it reads are refused, unless "R2INDEX_PUBLIC_READS": "true" is set in "vars"
+  //   for an index anyone may read.
   // IP_HASH_SECRET (optional, hashes client IP addresses so unique clients can be counted
   //   without keeping the address; see "IP Address Hashing" in the README): wrangler secret put IP_HASH_SECRET
   "secrets": {

@@ -15,18 +15,26 @@ function validateToken(c: Context<{ Bindings: Env }>, expectedToken: string): Re
     return c.json(Errors.INVALID_AUTH_FORMAT, 401);
   }
 
-  if (token !== expectedToken) {
+  if (!expectedToken || token !== expectedToken) {
     return c.json(Errors.INVALID_TOKEN, 403);
   }
 
   return null;
 }
 
+/** Whether the deployment says, in so many words, that anyone may read. */
+function readsArePublic(env: Env): boolean {
+  const value = env.R2INDEX_PUBLIC_READS;
+  return value === true || (typeof value === 'string' && value.trim().toLowerCase() === 'true');
+}
+
 export async function readAuthMiddleware(c: Context<{ Bindings: Env }>, next: Next) {
   const readToken = c.env.R2INDEX_READ_TOKEN;
+  const writeToken = c.env.R2INDEX_WRITE_TOKEN;
 
-  // If no read token is configured, read operations are public
-  if (!readToken) {
+  // Reads are public only where the deployment asks for it (R2INDEX_PUBLIC_READS).
+  // A read token that is missing opens nothing: the write token still reads.
+  if (!readToken && readsArePublic(c.env)) {
     await next();
     return;
   }
@@ -44,7 +52,7 @@ export async function readAuthMiddleware(c: Context<{ Bindings: Env }>, next: Ne
     return c.json(Errors.INVALID_AUTH_FORMAT, 401);
   }
 
-  if (token !== readToken && token !== c.env.R2INDEX_WRITE_TOKEN) {
+  if (!(readToken && token === readToken) && !(writeToken && token === writeToken)) {
     return c.json(Errors.INVALID_TOKEN, 403);
   }
 

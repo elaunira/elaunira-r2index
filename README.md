@@ -117,9 +117,13 @@ Version 2.3.0 adds `0005`, which gives `file_downloads` a `country` column. It i
 # Required: token for write operations (create, update, delete)
 wrangler secret put R2INDEX_WRITE_TOKEN
 
-# Optional: token for read operations (if unset, read operations are public)
+# Token for read operations
 wrangler secret put R2INDEX_READ_TOKEN
 ```
+
+Without a read token, reads are refused to everyone but the holder of the write token. For an index anyone may read, set `"R2INDEX_PUBLIC_READS": "true"` in the `vars` of your `wrangler.jsonc` and set no read token.
+
+Version 3.0.0 changed this: before it, reads were public as soon as the read token was unset, so a deployment that lost its secret opened without a word. A deployment that relied on that must now set `R2INDEX_PUBLIC_READS`.
 
 ### 8. Deploy
 
@@ -157,7 +161,8 @@ See [`wrangler.example.jsonc`](wrangler.example.jsonc) for the full configuratio
 | `DOWNLOADS_RETENTION_DAYS` | Days to keep download records before cleanup | `365` for the cleanup endpoint; nothing is deleted by `runMaintenance` when unset |
 | `IP_HASH_SECRET` | Secret that client IP addresses are hashed with (set via `wrangler secret put`). When set, every download also stores the hash and unique clients are counted on it. See [IP Address Hashing](#ip-address-hashing). | Optional |
 | `R2INDEX_WRITE_TOKEN` | Bearer token for write operations (set via `wrangler secret put`) | Required |
-| `R2INDEX_READ_TOKEN` | Bearer token for read operations (set via `wrangler secret put`). If unset, read operations are public. The write token also grants read access. | Optional |
+| `R2INDEX_READ_TOKEN` | Bearer token for read operations (set via `wrangler secret put`). The write token also grants read access. | Required unless `R2INDEX_PUBLIC_READS` is `true` |
+| `R2INDEX_PUBLIC_READS` | `true` for an index anyone may read: read operations then need no token. Only looked at when `R2INDEX_READ_TOKEN` is unset. | Reads need a token |
 
 ### Bindings
 
@@ -294,7 +299,7 @@ The tuple `(bucket, remote_path, remote_filename, remote_version)` uniquely iden
 ## API Reference
 
 Authentication uses split tokens:
-- **Read operations** (GET): Require `R2INDEX_READ_TOKEN`. If unset, read operations are public. The write token also grants read access.
+- **Read operations** (GET): Require `R2INDEX_READ_TOKEN`. The write token also grants read access. Reads are public only when `R2INDEX_PUBLIC_READS` is `true` and no read token is set.
 - **Write operations** (POST, PUT, DELETE): Always require `R2INDEX_WRITE_TOKEN`.
 
 Pass the token via `Authorization: Bearer <token>` header.

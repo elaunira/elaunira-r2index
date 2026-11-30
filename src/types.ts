@@ -13,11 +13,16 @@ export interface Env {
   // every download also stores the hash and unique clients are counted on it.
   // Needs migration 0004. Changing it breaks the continuity of unique counts.
   IP_HASH_SECRET?: string;
-  R2INDEX_READ_TOKEN?: string; // Optional: if empty or unset, read operations are public
+  // Set to "true" for an index anyone may read: read operations then need no
+  // token. Only looked at when R2INDEX_READ_TOKEN is unset.
+  R2INDEX_PUBLIC_READS?: string | boolean;
+  // Token for read operations. Without it, and without R2INDEX_PUBLIC_READS,
+  // reads are refused to everyone but the holder of the write token.
+  R2INDEX_READ_TOKEN?: string;
   R2INDEX_WRITE_TOKEN: string;
   // R2 bucket bindings are resolved dynamically: a bucket name like "my-assets"
   // maps to a binding named "MY_ASSETS" (uppercased, hyphens replaced with underscores).
-  [key: string]: R2Bucket | D1Database | string | Record<string, unknown> | undefined;
+  [key: string]: R2Bucket | D1Database | string | boolean | Record<string, unknown> | undefined;
 }
 
 export interface Variables {

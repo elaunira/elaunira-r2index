@@ -46,7 +46,7 @@ app.use('*', cors({
 // Health check (no auth required)
 app.get('/health', (c) => c.json({ status: 'ok' }));
 
-// Read auth for GET requests (public if R2INDEX_READ_TOKEN is not set)
+// Read auth for GET requests (public only if R2INDEX_PUBLIC_READS says so and no read token is set)
 app.on('GET', '/*', readAuthMiddleware);
 
 // Write auth for mutating requests (always requires R2INDEX_WRITE_TOKEN)
